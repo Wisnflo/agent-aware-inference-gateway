@@ -1,12 +1,12 @@
 # Agent-Aware Inference Gateway
 
-面向**本地 `llama.cpp`/Ollama + 云端 OpenAI 兼容 API 混部**的 Python asyncio 推理网关（`v0.5.0`），提供两级 Provider/Target 拓扑与三层舱壁隔离、Provider 滑动窗口 RPM 整形、Agent 步数优先级队列、EWMA TTFT 半开熔断、前缀/KV 缓存感知路由，以及开箱即用的 Prometheus + Grafana 观测栈。
+面向**本地 `llama.cpp`/Ollama + 云端 OpenAI / Anthropic 兼容 API 混部**的 Python asyncio 推理网关，提供两级 Provider/Target 拓扑与三层舱壁隔离、Provider 滑动窗口 RPM 整形、Agent 步数优先级队列、EWMA TTFT 半开熔断、前缀/KV 缓存感知路由，以及开箱即用的 Prometheus + Grafana 观测栈。
 
 ## 解决什么问题
 
 多轮 Agent 推理存在三类典型痛点：① 轮询打散长 System+Tools 前缀导致重复 Prefill；② 云端聚合 API 的并发/RPM 限流会把 13% 的单请求 429 放大成 50% 的整条 Agent 轨迹失败，而重型生图/OCR 流量又会挤占文本 Agent 配额；③ 慢节点在 `/health` 仍返回 200 时持续拖垮尾延迟。
 
-网关通过 `X-Session-ID` 与 `X-Agent-Step` / `X-Agent-Priority` 显式感知会话和轨迹进度，结合三层舱壁准入、60s 滑动窗口 RPM 整形、RPM 溢出跨 Provider 降级与 EWMA 半开熔断来保障整条 Agent 轨迹的 SLO Goodput 与真实账单成本。路由基础设计参考 [vLLM Router](https://github.com/vllm-project/production-stack/tree/main/src/vllm_router)，完整演进蓝图见 [v0.3–v0.5 架构 RFC](docs/rfc-v0.3-architecture.md)，前缀路由细节见[前缀路由](docs/prefix-routing.md)。
+网关通过 `X-Session-ID`、`X-Agent-Step` / `X-Agent-Priority` 以及 Anthropic 多轮对话深度显式感知会话和轨迹进度，结合三层舱壁准入、60s 滑动窗口 RPM 整形、RPM 溢出跨 Provider 降级与 EWMA 半开熔断来保障整条 Agent 轨迹的 SLO Goodput 与真实账单成本。路由基础设计参考 [vLLM Router](https://github.com/vllm-project/production-stack/tree/main/src/vllm_router)，前缀路由细节见[前缀路由](docs/prefix-routing.md)。
 
 ## 架构
 
@@ -95,19 +95,30 @@ LLAMA_ARG_DEVICE=none LLAMA_ARG_N_GPU_LAYERS=0 \
 uv run --locked pytest -q -m real_backend
 ```
 
-单元测试与集成测试（250 项非真机用例，CI 覆盖 Python 3.11/3.12/3.13）覆盖混部拓扑、三层舱壁、RPM 整形、步数优先队列、EWMA 熔断、路由状态机与 SSE 分帧；HTTP 集成测试启动真实 Uvicorn 和可控假后端验证故障交错与资源回收。历史发布验证记录见[发布验证记录](docs/release-verification.md)，`v0.3–v0.4` 真实混部消融实验见[v0.4 消融报告](docs/benchmarks-v0.4.md)。
+单元测试与集成测试（CI 覆盖 Python 3.11/3.12/3.13）覆盖混部拓扑、原生 Anthropic `/v1/messages` 协议、三层舱壁、RPM 整形、步数优先队列、EWMA 熔断、路由状态机与 SSE 分帧；HTTP 集成测试启动真实 Uvicorn 和可控假后端验证故障交错与资源回收。
 
 测试通过只覆盖相应用例。网关任务结束、上游连接关闭和推理引擎内部停止计算是不同层次；当前证据不证明所有内部 KV 或 slot 操作均已取消。
 
-## 混部实测消融结果（v0.3–v0.4）
+## 量化实测结果
 
-在 MacBook Air M4（24 GB，双本地 Ollama `openbmb/minicpm5-2b:2b` 实例）+ 云端 OpenAI 兼容聚合 API（20 并发 / 20 RPM 双限流）上，通过 `bench/run_agent_bench.py` 跑出的真实多轮 Agent 轨迹量化对比如下（完整实验口径与原始结果见 [v0.4 消融报告](docs/benchmarks-v0.4.md)）：
+### 1. 真实 Claude Code 5 并发 A/B 对照（原生 `/v1/messages`）
+
+通过 `bench/run_claude_code_ab.py` 同时启动 5 个真实 `claude -p` 代码阅读任务（`deepseek-flash`，对比经本地 Docker 网关转发与直连云端）：
+
+| 对照组 | 任务完成率 | 5 并发总墙钟 | 单任务 p50 / max | 网关观测指标（`/metrics` 增量） |
+|---|---:|---:|---:|---|
+| **经 Gateway 转发** | **`5/5`（100%）** | **`10.71 s`** | `7.49 s / 10.71 s` | `12/12` HTTP 200 完成、`0` 上游 429、`0` 超时、平均 TTFT **`471.21 ms`**、有效缓存命中率 **`88.11%`**（`147,520 / 167,420` tokens） |
+| **直连云端基线** | `5/5`（100%） | `17.09 s` | `6.99 s / 17.08 s` | 无服务端 TTFT / 缓存命中率 / 429 细粒度遥测 |
+
+### 2. 本地 + 云端混部消融实验
+
+在 MacBook Air M4（24 GB，双本地 Ollama `openbmb/minicpm5-2b:2b` 实例）+ 云端 OpenAI 兼容聚合 API（20 并发 / 20 RPM 双限流）上，通过 `bench/run_agent_bench.py` 跑出的多轮 Agent 轨迹量化对比如下（完整实验口径与原始数据见 [混部消融报告](docs/benchmarks-v0.4.md)）：
 
 | 场景 / 策略 | HTTP 429 | 整条轨迹完成率 | SLO Goodput | TTFT p50 / p95 | 整条轨迹 p95 | 有效缓存命中率 | 真实账单成本 |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| **W1 云端 `v0.3` 基线**（仅并发准入） | `3` | `50.0%`（3/6） | `73.91%` | `1521.9 / 3615.9 ms` | `10246.2 ms`（仅 3 条） | `42.06%` | `0.026132` |
-| **W1 云端 `v0.4` RPM 整形 + 步数优先** | **`0`** | **`100.0%`**（6/6） | `91.67%` | **`1058.5`** / `42835.5 ms` | `55317.1 ms` | `48.15%` | `0.029365` |
-| **W1 `v0.4` + RPM 溢出切本地** | **`0`** | **`100.0%`**（6/6） | `79.17%` | `1310.1` / **`11745.5 ms`** | **`18988.1 ms`** | `44.76%` | `0.023351` |
+| **W1 云端基线**（仅并发准入） | `3` | `50.0%`（3/6） | `73.91%` | `1521.9 / 3615.9 ms` | `10246.2 ms`（仅 3 条） | `42.06%` | `0.026132` |
+| **W1 云端 RPM 整形 + 步数优先** | **`0`** | **`100.0%`**（6/6） | `91.67%` | **`1058.5`** / `42835.5 ms` | `55317.1 ms` | `48.15%` | `0.029365` |
+| **W1 RPM 溢出切本地** | **`0`** | **`100.0%`**（6/6） | `79.17%` | `1310.1` / **`11745.5 ms`** | **`18988.1 ms`** | `44.76%` | `0.023351` |
 | **W4 本地+云端分级混部**（18 本地 + 6 云端思考） | **`0`** | **`100.0%`**（6/6） | **`100.0%`** | **`1115.2 / 1991.2 ms`** | **`8405.2 ms`** | **`77.85%`** | **`0.005571`**（**-81.0%**） |
 | **W2 本地双实例 KV 驱逐（`kv_cache_aware`）** | **`0`** | **`100.0%`**（6/6） | **`87.50%`** | **`717.9 / 5724.9 ms`** | `30338.7 ms` | **`79.54%`** | 本地免费 |
 
@@ -116,11 +127,11 @@ uv run --locked pytest -q -m real_backend
 仓库内置了 `Dockerfile`、`docker-compose.yml` 与预置 Grafana Dashboard（[agent-gateway-overview.json](deploy/grafana/dashboards/agent-gateway-overview.json)），展示各目标 QPS、TTFT p50/p95、有效缓存命中率、三层舱壁并发/队列深度、RPM 整形/429/降级事件及累计上游成本：
 
 ```bash
-export CLOUD_API_KEY="你的Key"
-docker compose up -d --build
+cp config.hybrid.example.toml config.hybrid.toml
+GATEWAY_CONFIG=./config.hybrid.toml docker compose up -d --build
 ```
 
-启动后可访问 Gateway（`http://localhost:18080/health`）、Prometheus（`http://localhost:9090`）与 Grafana（`http://localhost:3000`，默认 `admin/admin`）。混部配置模板见 [config.hybrid.example.toml](config.hybrid.example.toml)，统一架构演进蓝图见 [v0.3–v0.5 架构 RFC](docs/rfc-v0.3-architecture.md)。
+启动后可访问 Gateway（`http://localhost:18080/health`）、Prometheus（`http://localhost:9090`）与 Grafana（`http://localhost:3000`，默认 `admin/admin`）。混部配置模板见 [config.hybrid.example.toml](config.hybrid.example.toml)，Claude Code 接入说明见 [Claude Code 接入指南](docs/claude-code-ccswitch.md)。
 
 ## Benchmark 口径
 
@@ -142,13 +153,13 @@ uv run --locked python -m bench.run_bench --repeat 5 \
 
 这些命令共享后端端口，应依次执行。B0 为轮询，B1 为会话亲和；比较固定模型、提示与请求顺序，每个策略和重复轮次重启后端及网关。原始记录与环境信息由脚本写入输出目录。
 
-完整流式完成才计入成功。报告须同时给出 offered、completed、拒绝、超时和错误数量；完成请求的 p50/p95 不代表全部用户请求的延迟。历史结果尚未按修正后的 SSE 完成规则和固定 CPU 条件重跑，因此 README 不保留历史性能提升数字。详细实验条件和公式见[Benchmark 说明](docs/benchmarks.md)。
+完整流式完成才计入成功。报告须同时给出 offered、completed、拒绝、超时和错误数量；完成请求的 p50/p95 不代表全部用户请求的延迟。详细实验条件和公式见[Benchmark 说明](docs/benchmarks.md)。
 
 ## 使用范围与限制
 
-该项目适合受信任本机或内网单进程环境下的混部实验与 AI Infra 工程展示。它没有 TLS 终止、多租户隔离、Kubernetes 服务发现或多副本分布式状态同步；admin 仅提供 loopback 限制和可选 bearer token。请求体按文本（1 MiB）/ 多模态（10 MiB）分级限流，但非流式响应仍完整读入内存。前缀/token 亲和是网关侧近似，不直接感知推理引擎内部物理 KV block 位置；本机 M4 2B + 云端 20 RPM API 消融结果不能直接外推至大规模 GPU 集群。
+该项目适合受信任本机或内网单进程环境下的混部推理与代理转发。它没有 TLS 终止、多租户隔离、Kubernetes 服务发现或多副本分布式状态同步；admin 仅提供 loopback 限制和可选 bearer token。请求体按文本（1 MiB）/ 多模态（10 MiB）分级限流，但非流式响应仍完整读入内存。前缀/token 亲和是网关侧近似，不直接感知推理引擎内部物理 KV block 位置；本机 M4 2B + 云端 20 RPM API 消融结果不能直接外推至大规模 GPU 集群。
 
-部署边界、流式状态码和健康恢复行为见[限制](docs/limitations.md)；指标含义见[指标说明](docs/metrics.md)。[工程讲解提纲](docs/engineering-review.md)可用于准备代码演示。
+部署边界、流式状态码和健康恢复行为见[限制](docs/limitations.md)；指标含义见[指标说明](docs/metrics.md)。
 
 ## 许可证与发布
 

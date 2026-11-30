@@ -8,7 +8,7 @@ services:
       CLOUD_API_KEY: "${CLOUD_API_KEY:-}"
       GATEWAY_ADMIN_TOKEN: "${GATEWAY_ADMIN_TOKEN:-}"
     volumes:
-      - ./config.hybrid.example.toml:/app/config.toml:ro
+      - ${GATEWAY_CONFIG:-./config.hybrid.example.toml}:/app/config.toml:ro
     extra_hosts:
       - "host.docker.internal:host-gateway"
     restart: unless-stopped

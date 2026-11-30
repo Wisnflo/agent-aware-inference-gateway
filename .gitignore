@@ -17,6 +17,7 @@ htmlcov/
 /config.local*.toml
 /config.*.local.toml
 /config.secrets*.toml
+/docker-compose.override.yml
 /config.private*.toml
 /secrets/
 /.credentials/
@@ -51,8 +52,9 @@ llama-server
 llama-cli
 .run/
 
-# Generated benchmark output; source and reviewed evidence remain visible.
+# Generated benchmark output and local-only journals; source remains visible.
 /bench/logs/
 /bench/results/
+/evidence/
 *.log
 .DS_Store
