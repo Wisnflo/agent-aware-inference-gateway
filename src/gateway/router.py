@@ -1,4 +1,4 @@
-"""Routing policies with health-aware and prefix-aware selection.
+"""Routing policies with health-aware, model/capability-aware, and prefix-aware selection.
 
 Policies:
 
@@ -7,11 +7,12 @@ Policies:
 * ``prefix_affinity`` - SHA-256 character-chunk trie of the prompt prefix;
   requests with the same textual prefix prefer the backend that served it.
 * ``kv_cache_aware`` - the same prefix trie, but cache-hit feedback from
-  llama.cpp ``timings.cache_n`` is used to prefer *verified* cache locations.
-  A text match alone is never called a KV-cache location.
+  ``timings.cache_n`` or ``usage.prompt_tokens_details.cached_tokens`` is used
+  to prefer *verified* cache locations.
 
-Health filtering is passed in by the caller as a set of backend ids.  ``None``
-means "all eligible" (unit tests/unknown health).
+In hybrid v0.3+ topologies, ``filter_candidates()`` enforces route and
+capability isolation (preventing text fallbacks into OCR/image-gen targets)
+before invoking the active strategy scorer.
 """
 
 from __future__ import annotations
@@ -44,6 +45,88 @@ class RoutingDecision:
     cache_verified: bool = False
     prefix_match_tokens: int = 0
     load_overflow: bool = False
+    model_fallback: bool = False
+
+
+def filter_eligible_ids(
+    backends: Sequence[Backend],
+    healthy_ids: set[str] | None,
+    *,
+    route: str | None = None,
+    logical_model: str | None = None,
+    required_capabilities: frozenset[str] | None = None,
+    fallback_map: Mapping[str, tuple[str, ...]] | None = None,
+    hybrid_topology: bool = False,
+    saturated_ids: set[str] | None = None,
+) -> tuple[set[str] | None, bool]:
+    """Filter eligible backend IDs by route, capabilities, logical model, and RPM saturation.
+
+    Returns ``(eligible_ids, used_model_fallback)``.  When all direct targets
+    for ``logical_model`` are in ``saturated_ids`` (for example, their provider
+    RPM window is exhausted), an unsaturated capability-compatible fallback
+    target is preferred; if no unsaturated fallback is available, the original
+    direct targets are returned so the request queues safely instead of failing.
+    """
+    if not hybrid_topology:
+        return healthy_ids, False
+
+    base_pool = [
+        b
+        for b in backends
+        if (healthy_ids is None or b.id in healthy_ids)
+        and (route is None or route in b.supported_routes)
+        and (
+            not required_capabilities
+            or required_capabilities.issubset(b.capabilities)
+        )
+    ]
+    if not base_pool:
+        return set(), False
+
+    if not logical_model:
+        return {b.id for b in base_pool}, False
+
+    sat = saturated_ids or set()
+    direct = [
+        b
+        for b in base_pool
+        if b.logical_model == logical_model or b.upstream_model == logical_model
+    ]
+    unsaturated_direct = [b for b in direct if b.id not in sat]
+    if unsaturated_direct:
+        return {b.id for b in unsaturated_direct}, False
+
+    if fallback_map and logical_model in fallback_map:
+        for fallback_model in fallback_map[logical_model]:
+            fb_matches = [
+                b
+                for b in base_pool
+                if (
+                    b.logical_model == fallback_model
+                    or b.upstream_model == fallback_model
+                )
+                and b.id not in sat
+            ]
+            if fb_matches:
+                return {b.id for b in fb_matches}, True
+
+    # If direct targets exist (even if RPM-saturated), keep them so the pacer
+    # queues them cleanly rather than failing with 503.
+    if direct:
+        return {b.id for b in direct}, False
+
+    if fallback_map and logical_model in fallback_map:
+        for fallback_model in fallback_map[logical_model]:
+            fb_matches = [
+                b
+                for b in base_pool
+                if b.logical_model == fallback_model
+                or b.upstream_model == fallback_model
+            ]
+            if fb_matches:
+                return {b.id for b in fb_matches}, True
+
+    return set(), False
 
 
 class Router(Protocol):
@@ -84,7 +167,7 @@ class Router(Protocol):
         cached_tokens: int,
         prefix_tokens: Sequence[int] | None = None,
     ) -> None:
-        """Record observed llama.cpp cache evidence."""
+        """Record observed cache evidence."""
 
     def remove_backend(self, backend_id: str) -> None:
         """Forget a backend; used by dynamic registry changes."""
@@ -142,17 +225,17 @@ class RoundRobinRouter:
         eligible = _eligible(self._backends, healthy_ids)
         if not eligible:
             raise NoHealthyBackend("no healthy backend available")
-        start = self._next % len(self._backends)
+        index = self._next
         self._next += 1
-        preferred = self._backends[start]
+        preferred = self._backends[index % len(self._backends)]
         eligible_ids = {backend.id for backend in eligible}
-        if preferred.id in eligible_ids:
+        if len(eligible) == len(self._backends):
             return RoutingDecision(preferred, preferred.id, False)
-        for offset in range(1, len(self._backends) + 1):
-            candidate = self._backends[(start + offset) % len(self._backends)]
-            if candidate.id in eligible_ids:
-                return RoutingDecision(candidate, preferred.id, True)
-        raise NoHealthyBackend("no healthy backend available")
+        # Distribute evenly across the eligible subset instead of skewing toward
+        # the first eligible target after a block of non-matching models.
+        chosen = eligible[index % len(eligible)]
+        failover = preferred.id not in eligible_ids
+        return RoutingDecision(chosen, preferred.id, failover)
 
     def select(
         self,
@@ -367,31 +450,34 @@ class PrefixAffinityRouter:
         eligible = _eligible(self._backends, healthy_ids)
         if not eligible:
             raise NoHealthyBackend("no healthy backend available")
-        available = {backend.id for backend in eligible}
-        token_mode = prefix_tokens is not None
-        if token_mode:
-            match = self._trie.match_tokens(prefix_tokens, available)
-            minimum = self._prefix.min_match_tokens
-        else:
-            match = self._trie.match(prompt, available)
-            minimum = self._prefix.min_match_chars
-        if match.length >= minimum and match.backends:
-            chosen, preferred_id, _, overflow = self._select_with_overflow(
-                eligible,
-                match.backends,
-                frozenset(),
-                session_id,
-                loads,
-                prefer_verified=False,
-            )
-            return RoutingDecision(
-                chosen,
-                preferred_id,
-                False,
-                prefix_match_chars=0 if token_mode else match.length,
-                prefix_match_tokens=match.length if token_mode else 0,
-                load_overflow=overflow,
-            )
+        available = {
+            backend.id for backend in eligible if backend.prefix_cache_enabled
+        }
+        if available:
+            token_mode = prefix_tokens is not None
+            if token_mode:
+                match = self._trie.match_tokens(prefix_tokens, available)
+                minimum = self._prefix.min_match_tokens
+            else:
+                match = self._trie.match(prompt, available)
+                minimum = self._prefix.min_match_chars
+            if match.length >= minimum and match.backends:
+                chosen, preferred_id, _, overflow = self._select_with_overflow(
+                    eligible,
+                    match.backends,
+                    frozenset(),
+                    session_id,
+                    loads,
+                    prefer_verified=False,
+                )
+                return RoutingDecision(
+                    chosen,
+                    preferred_id,
+                    False,
+                    prefix_match_chars=0 if token_mode else match.length,
+                    prefix_match_tokens=match.length if token_mode else 0,
+                    load_overflow=overflow,
+                )
         base = self._fallback.decide(session_id, healthy_ids, prompt, loads)
         return RoutingDecision(
             base.backend,
@@ -454,10 +540,8 @@ class PrefixAffinityRouter:
 class KvCacheAwareRouter(PrefixAffinityRouter):
     """Prefix routing that prefers backends with observed cache reuse.
 
-    A textual prefix match is only a candidate.  ``verified`` comes from a
-    real llama.cpp ``cache_n > 0`` timing, so it is evidence about this
-    gateway's observed cache behavior, not a claim that the gateway can query
-    KV-cache block locations.
+    A textual prefix match is only a candidate.  ``verified`` comes from
+    real observed ``cache_n > 0`` or ``cached_tokens > 0`` feedback.
     """
 
     strategy = KV_CACHE_AWARE
@@ -473,34 +557,37 @@ class KvCacheAwareRouter(PrefixAffinityRouter):
         eligible = _eligible(self._backends, healthy_ids)
         if not eligible:
             raise NoHealthyBackend("no healthy backend available")
-        available = {backend.id for backend in eligible}
-        token_mode = prefix_tokens is not None
-        if token_mode:
-            match = self._trie.match_tokens(prefix_tokens, available)
-            minimum = self._prefix.min_match_tokens
-        else:
-            match = self._trie.match(prompt, available)
-            minimum = self._prefix.min_match_chars
-        if match.length >= minimum and match.backends:
-            chosen, preferred_id, cache_verified, overflow = (
-                self._select_with_overflow(
-                    eligible,
-                    match.backends,
-                    match.verified,
-                    session_id,
-                    loads,
-                    prefer_verified=True,
+        available = {
+            backend.id for backend in eligible if backend.prefix_cache_enabled
+        }
+        if available:
+            token_mode = prefix_tokens is not None
+            if token_mode:
+                match = self._trie.match_tokens(prefix_tokens, available)
+                minimum = self._prefix.min_match_tokens
+            else:
+                match = self._trie.match(prompt, available)
+                minimum = self._prefix.min_match_chars
+            if match.length >= minimum and match.backends:
+                chosen, preferred_id, cache_verified, overflow = (
+                    self._select_with_overflow(
+                        eligible,
+                        match.backends,
+                        match.verified,
+                        session_id,
+                        loads,
+                        prefer_verified=True,
+                    )
                 )
-            )
-            return RoutingDecision(
-                chosen,
-                preferred_id,
-                False,
-                prefix_match_chars=0 if token_mode else match.length,
-                cache_verified=cache_verified,
-                prefix_match_tokens=match.length if token_mode else 0,
-                load_overflow=overflow,
-            )
+                return RoutingDecision(
+                    chosen,
+                    preferred_id,
+                    False,
+                    prefix_match_chars=0 if token_mode else match.length,
+                    cache_verified=cache_verified,
+                    prefix_match_tokens=match.length if token_mode else 0,
+                    load_overflow=overflow,
+                )
         base = self._fallback.decide(session_id, healthy_ids, prompt, loads)
         return RoutingDecision(
             base.backend,

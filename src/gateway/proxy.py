@@ -43,11 +43,23 @@ from .admission import (
     acquire_with_disconnect,
 )
 from .backends import Backend, BackendPool
+from .circuit import BackendCircuitTracker
 from .config import GatewayConfig
 from .metrics import Metrics
 from .middleware import REQUEST_ID_HEADER
+from .models import (
+    ROUTE_CHAT_COMPLETIONS,
+    ROUTE_IMAGES_GENERATIONS,
+    extract_usage_observation,
+)
 from .prefix import extract_prompt
-from .router import NoHealthyBackend, Router, RoutingDecision, session_fingerprint
+from .router import (
+    NoHealthyBackend,
+    Router,
+    RoutingDecision,
+    filter_eligible_ids,
+    session_fingerprint,
+)
 from .sse import SSEEventDecoder, first_content
 
 logger = logging.getLogger("gateway.proxy")
@@ -64,8 +76,13 @@ HOP_BY_HOP = {
     "host",
     "content-length",
 }
-# Gateway-internal header; it must not leak into upstream logs.
-INTERNAL_HEADERS = {"x-session-id"}
+# Gateway-internal headers; they must not leak into upstream logs.
+INTERNAL_HEADERS = {
+    "x-session-id",
+    "x-agent-run-id",
+    "x-agent-step",
+    "x-agent-priority",
+}
 PASS_RESPONSE_HEADERS = {"content-type", "cache-control", "etag", "last-modified"}
 
 RETRY_AFTER_SECONDS = 1
@@ -95,7 +112,152 @@ class _ClientGone(Exception):
 
 
 class _BodyTooLarge(Exception):
-    """The request body exceeded ``max_request_body_bytes``."""
+    """The request body exceeded the configured byte cap."""
+
+
+@dataclass(frozen=True)
+class _ParsedBodyMeta:
+    logical_model: str | None = None
+    stream: bool = False
+    has_vision: bool = False
+    required_capabilities: frozenset[str] = frozenset({"text"})
+    prompt_text: str = ""
+
+
+def _inspect_body(route: str, body: bytes) -> _ParsedBodyMeta:
+    """Extract model, stream flag, multimodal capabilities, and safe text prompt."""
+    if route == ROUTE_IMAGES_GENERATIONS:
+        model = None
+        if body:
+            try:
+                data = json.loads(body)
+                if isinstance(data, dict) and isinstance(data.get("model"), str):
+                    model = data["model"].strip() or None
+            except (ValueError, RecursionError, UnicodeDecodeError):
+                pass
+        return _ParsedBodyMeta(
+            logical_model=model,
+            stream=False,
+            has_vision=False,
+            required_capabilities=frozenset({"image_generation"}),
+            prompt_text="",
+        )
+
+    model = None
+    stream = False
+    has_vision = False
+    if body:
+        try:
+            data = json.loads(body)
+        except (ValueError, RecursionError, UnicodeDecodeError):
+            data = None
+        if isinstance(data, dict):
+            raw_model = data.get("model")
+            if isinstance(raw_model, str) and raw_model.strip():
+                model = raw_model.strip()
+            stream = bool(data.get("stream") is True)
+            messages = data.get("messages")
+            if isinstance(messages, list):
+                for msg in messages:
+                    if not isinstance(msg, dict):
+                        continue
+                    content = msg.get("content")
+                    if isinstance(content, list):
+                        for item in content:
+                            if not isinstance(item, dict):
+                                continue
+                            item_type = item.get("type")
+                            if item_type in ("image_url", "input_image") or "image_url" in item:
+                                has_vision = True
+                                break
+                    if has_vision:
+                        break
+
+    required_caps = frozenset({"vision"}) if has_vision else frozenset({"text"})
+    prompt_text = extract_prompt(route, body)
+    return _ParsedBodyMeta(
+        logical_model=model,
+        stream=stream,
+        has_vision=has_vision,
+        required_capabilities=required_caps,
+        prompt_text=prompt_text,
+    )
+
+
+def _prepare_upstream_body(
+    route: str, body: bytes, backend: Backend, *, stream: bool
+) -> bytes:
+    """Rewrite upstream model name or inject stream_options only when configured."""
+    needs_model = backend.upstream_model is not None
+    needs_include_usage = (
+        backend.inject_stream_include_usage
+        and stream
+        and route == ROUTE_CHAT_COMPLETIONS
+    )
+    if not needs_model and not needs_include_usage:
+        return body
+    try:
+        data = json.loads(body)
+    except (ValueError, RecursionError, UnicodeDecodeError):
+        return body
+    if not isinstance(data, dict):
+        return body
+    changed = False
+    if needs_model and data.get("model") != backend.upstream_model:
+        data["model"] = backend.upstream_model
+        changed = True
+    if needs_include_usage:
+        existing = data.get("stream_options")
+        if isinstance(existing, dict):
+            if existing.get("include_usage") is not True:
+                data["stream_options"] = {**existing, "include_usage": True}
+                changed = True
+        else:
+            data["stream_options"] = {"include_usage": True}
+            changed = True
+    if not changed:
+        return body
+    return json.dumps(data, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+
+
+def _extract_priority(request: Request) -> int:
+    """Resolve scheduling priority from X-Agent-Priority or X-Agent-Step."""
+    raw_prio = request.headers.get("x-agent-priority")
+    if raw_prio is not None:
+        try:
+            return int(raw_prio)
+        except ValueError:
+            pass
+    raw_step = request.headers.get("x-agent-step")
+    if raw_step is not None:
+        try:
+            return max(0, int(raw_step))
+        except ValueError:
+            pass
+    return 0
+
+
+def _parse_rate_limit_headers(headers) -> tuple[int | None, float | None]:
+    remaining: int | None = None
+    for key in (
+        "x-ratelimit-api_key-remaining-requests",
+        "x-ratelimit-remaining-requests",
+    ):
+        raw = headers.get(key)
+        if raw is not None:
+            try:
+                remaining = int(raw)
+                break
+            except ValueError:
+                pass
+    retry_after: float | None = None
+    raw_ra = headers.get("retry-after")
+    if raw_ra is not None:
+        try:
+            retry_after = float(raw_ra)
+        except ValueError:
+            retry_after = None
+    return remaining, retry_after
 
 
 @dataclass
@@ -257,6 +419,7 @@ class Proxy:
         metrics: Metrics,
         admission: AdmissionController,
         tokenizer=None,
+        circuit: BackendCircuitTracker | None = None,
     ) -> None:
         self.config = config
         self.pool = pool
@@ -264,7 +427,16 @@ class Proxy:
         self.metrics = metrics
         self.admission = admission
         self.tokenizer = tokenizer
+        self.circuit = circuit or BackendCircuitTracker()
         self.accepting = True
+
+    def _route_body_cap(self, route: str) -> int:
+        if self.config.hybrid_topology and route in (
+            ROUTE_CHAT_COMPLETIONS,
+            ROUTE_IMAGES_GENERATIONS,
+        ):
+            return self.config.max_multimodal_body_bytes
+        return self.config.max_request_body_bytes
 
     async def handle(self, request: Request, route: str) -> Response:
         if not self.accepting:
@@ -277,6 +449,7 @@ class Proxy:
         started = time.perf_counter()
         request_deadline = started + self.config.deadline.request_timeout_ms / 1000.0
         session_id = request.headers.get("x-session-id")
+        read_limit = self._route_body_cap(route)
 
         declared = request.headers.get("content-length")
         if declared is not None:
@@ -284,28 +457,25 @@ class Proxy:
                 declared_bytes = int(declared)
             except ValueError:
                 declared_bytes = None
-            if (
-                declared_bytes is not None
-                and declared_bytes > self.config.max_request_body_bytes
-            ):
+            if declared_bytes is not None and declared_bytes > read_limit:
                 self.metrics.request_body_rejected.labels(route).inc()
                 return _error(
                     413,
                     "request_too_large",
-                    f"request body exceeds {self.config.max_request_body_bytes} bytes",
+                    f"request body exceeds {read_limit} bytes",
                 )
 
         try:
             async with asyncio.timeout(
                 max(0.000001, request_deadline - time.perf_counter())
             ):
-                body = await self._read_body_limited(request)
+                body = await self._read_body_limited(request, read_limit)
         except _BodyTooLarge:
             self.metrics.request_body_rejected.labels(route).inc()
             return _error(
                 413,
                 "request_too_large",
-                f"request body exceeds {self.config.max_request_body_bytes} bytes",
+                f"request body exceeds {read_limit} bytes",
             )
         except TimeoutError:
             return self._no_backend_timeout(route, started, "request_deadline")
@@ -313,11 +483,26 @@ class Proxy:
             self._finish(route, NO_BACKEND, 499, started, None)
             return Response(status_code=499)
 
-        prompt = extract_prompt(route, body)
+        meta = _inspect_body(route, body)
+        if (
+            route != ROUTE_IMAGES_GENERATIONS
+            and not meta.has_vision
+            and len(body) > self.config.max_request_body_bytes
+        ):
+            self.metrics.request_body_rejected.labels(route).inc()
+            return _error(
+                413,
+                "request_too_large",
+                f"request body exceeds {self.config.max_request_body_bytes} bytes",
+            )
+
+        prompt = meta.prompt_text
         prefix_tokens = None
         if (
             self.tokenizer is not None
             and prompt
+            and not meta.has_vision
+            and route != ROUTE_IMAGES_GENERATIONS
             and getattr(self.router, "strategy", None)
             in ("prefix_affinity", "kv_cache_aware")
         ):
@@ -325,11 +510,23 @@ class Proxy:
                 prompt,
                 remaining_s=max(0.0, request_deadline - time.perf_counter()),
             )
-        healthy = self.pool.healthy_ids()
+
+        healthy = self.circuit.available_ids(self.pool.healthy_ids())
+        saturated = self._rpm_saturated_ids()
+        eligible_ids, used_model_fallback = filter_eligible_ids(
+            self.pool.backends,
+            healthy,
+            route=route,
+            logical_model=meta.logical_model,
+            required_capabilities=meta.required_capabilities,
+            fallback_map=self.config.fallback_map,
+            hybrid_topology=self.config.hybrid_topology,
+            saturated_ids=saturated,
+        )
         try:
             decision = self.router.decide(
                 session_id,
-                healthy,
+                eligible_ids,
                 prompt=prompt,
                 loads=self._backend_loads(),
                 prefix_tokens=prefix_tokens,
@@ -337,10 +534,20 @@ class Proxy:
             if decision.backend.draining:
                 # A concurrent admin drain may have excluded the backend after
                 # this routing decision was formed; re-route once.
-                healthy = healthy - {decision.backend.id}
+                retry_healthy = healthy - {decision.backend.id}
+                eligible_ids, used_model_fallback = filter_eligible_ids(
+                    self.pool.backends,
+                    retry_healthy,
+                    route=route,
+                    logical_model=meta.logical_model,
+                    required_capabilities=meta.required_capabilities,
+                    fallback_map=self.config.fallback_map,
+                    hybrid_topology=self.config.hybrid_topology,
+                    saturated_ids=saturated,
+                )
                 decision = self.router.decide(
                     session_id,
-                    healthy,
+                    eligible_ids,
                     prompt=prompt,
                     loads=self._backend_loads(),
                     prefix_tokens=prefix_tokens,
@@ -350,7 +557,11 @@ class Proxy:
             self.metrics.request_duration.labels(route, NO_BACKEND.id).observe(
                 time.perf_counter() - started
             )
-            logger.warning("proxy no healthy backend route=%s", route)
+            logger.warning(
+                "proxy no healthy backend route=%s model=%s",
+                route,
+                meta.logical_model or "-",
+            )
             return _error(
                 503,
                 "no_healthy_backend",
@@ -360,6 +571,8 @@ class Proxy:
 
         backend = decision.backend
         strategy = getattr(self.router, "strategy", "unknown")
+        if used_model_fallback and meta.logical_model:
+            self.metrics.model_fallbacks.labels(meta.logical_model, backend.id).inc()
         if decision.load_overflow:
             self.metrics.prefix_decisions.labels(strategy, "overflow").inc()
         elif decision.prefix_match_tokens:
@@ -376,7 +589,7 @@ class Proxy:
             self.metrics.prefix_match_chars.labels(backend.id).observe(
                 decision.prefix_match_chars
             )
-        elif strategy in ("prefix_affinity", "kv_cache_aware"):
+        elif strategy in ("prefix_affinity", "kv_cache_aware") and backend.prefix_cache_enabled:
             self.metrics.prefix_decisions.labels(strategy, "fallback").inc()
         if decision.failover:
             self.metrics.routing_failovers.labels(
@@ -396,8 +609,16 @@ class Proxy:
             session_fingerprint(session_id),
         )
 
+        priority = _extract_priority(request)
         try:
-            ticket = await self._acquire(request, route, backend, request_deadline)
+            if priority:
+                ticket = await self._acquire(
+                    request, route, backend, request_deadline, priority=priority
+                )
+            else:
+                ticket = await self._acquire(
+                    request, route, backend, request_deadline
+                )
         except AdmissionDraining:
             self.metrics.admission_rejected.labels(backend.id).inc()
             self.sync_capacity_metrics()
@@ -451,9 +672,14 @@ class Proxy:
         admitted_at = (
             ticket.admitted_at if ticket.admitted_at is not None else time.perf_counter()
         )
+        exec_budget_ms = (
+            backend.execution_timeout_ms
+            if backend.execution_timeout_ms is not None
+            else self.config.deadline.execution_timeout_ms
+        )
         execution_deadline = min(
             request_deadline,
-            admitted_at + self.config.deadline.execution_timeout_ms / 1000.0,
+            admitted_at + exec_budget_ms / 1000.0,
         )
         if admitted_at >= request_deadline:
             return self._timeout_with_ticket(
@@ -465,18 +691,13 @@ class Proxy:
                 "request deadline expired before execution",
             )
 
-        try:
-            headers = self._upstream_headers(request)
-        except Exception:
-            self._release(ticket, route, backend, AdmissionState.FAILED)
-            raise
-
         return await self._execute(
             request=request,
             route=route,
             session_id=session_id,
             body=body,
-            headers=headers,
+            meta=meta,
+            priority=priority,
             started=started,
             request_deadline=request_deadline,
             execution_deadline=execution_deadline,
@@ -487,16 +708,27 @@ class Proxy:
         )
 
     async def get_models(self, request: Request) -> Response:
-        """Forward ``GET /v1/models`` to a healthy backend.
-
-        Model listing is read-only and not admitted against inference capacity;
-        it still uses the request deadline and the normal health filter.
-        """
+        """Serve ``GET /v1/models`` (synthesized for hybrid, forwarded for legacy)."""
         if not self.accepting:
             return _error(503, "shutting_down", "gateway is shutting down")
         started = time.perf_counter()
-        deadline = started + self.config.deadline.request_timeout_ms / 1000.0
         route = "v1_models"
+        if self.config.hybrid_topology:
+            seen: dict[str, dict] = {}
+            for backend in self.pool.backends:
+                if backend.logical_model not in seen:
+                    seen[backend.logical_model] = {
+                        "id": backend.logical_model,
+                        "object": "model",
+                        "owned_by": backend.provider_id,
+                        "tier": backend.tier,
+                        "capabilities": sorted(backend.capabilities),
+                        "routes": sorted(backend.supported_routes),
+                    }
+            self._finish(route, NO_BACKEND, 200, started, None)
+            return JSONResponse({"object": "list", "data": list(seen.values())})
+
+        deadline = started + self.config.deadline.request_timeout_ms / 1000.0
         try:
             decision = self.router.decide(None, self.pool.healthy_ids())
         except NoHealthyBackend:
@@ -507,8 +739,9 @@ class Proxy:
             return _error(503, "no_healthy_backend", "backend client is not started")
         try:
             async with asyncio.timeout(max(0.000001, deadline - time.perf_counter())):
+                models_path = "/models" if backend.base_url.endswith("/v1") else "/v1/models"
                 response = await backend.client.get(
-                    "/v1/models",
+                    models_path,
                     headers={REQUEST_ID_HEADER: getattr(request.state, "request_id", "")},
                 )
                 raw = await response.aread()
@@ -540,7 +773,8 @@ class Proxy:
         route: str,
         session_id: str | None,
         body: bytes,
-        headers: dict[str, str],
+        meta: _ParsedBodyMeta,
+        priority: int = 0,
         started: float,
         request_deadline: float,
         execution_deadline: float,
@@ -570,11 +804,15 @@ class Proxy:
                     )
 
                 try:
+                    attempt_headers = self._upstream_headers(request, backend)
+                    attempt_body = _prepare_upstream_body(
+                        route, body, backend, stream=meta.stream
+                    )
                     upstream_request = backend.client.build_request(
                         "POST",
-                        self._upstream_path(request, route),
-                        content=body,
-                        headers=headers,
+                        self._upstream_path(request, route, backend),
+                        content=attempt_body,
+                        headers=attempt_headers,
                     )
                 except Exception:
                     self._release(ticket, route, backend, AdmissionState.FAILED)
@@ -638,10 +876,20 @@ class Proxy:
                     self.metrics.retries.labels(backend.id, "connect").inc()
                     failed_backend = backend
                     healthy = self.pool.healthy_ids() - {failed_backend.id}
+                    retry_eligible, _ = filter_eligible_ids(
+                        self.pool.backends,
+                        healthy,
+                        route=route,
+                        logical_model=meta.logical_model,
+                        required_capabilities=meta.required_capabilities,
+                        fallback_map=self.config.fallback_map,
+                        hybrid_topology=self.config.hybrid_topology,
+                        saturated_ids=self._rpm_saturated_ids(),
+                    )
                     try:
                         next_decision = self.router.decide(
                             session_id,
-                            healthy,
+                            retry_eligible,
                             prompt=prompt,
                             loads=self._backend_loads(),
                             prefix_tokens=prefix_tokens,
@@ -666,9 +914,18 @@ class Proxy:
                             getattr(self.router, "strategy", "unknown")
                         ).inc()
                     try:
-                        next_ticket = await self._acquire(
-                            request, route, next_backend, execution_deadline
-                        )
+                        if priority:
+                            next_ticket = await self._acquire(
+                                request,
+                                route,
+                                next_backend,
+                                execution_deadline,
+                                priority=priority,
+                            )
+                        else:
+                            next_ticket = await self._acquire(
+                                request, route, next_backend, execution_deadline
+                            )
                     except AdmissionDraining:
                         self.metrics.retry_results.labels(
                             failed_backend.id, next_backend.id, "draining"
@@ -775,18 +1032,22 @@ class Proxy:
                 ).inc()
                 retry_from = None
 
+            self._observe_rate_limit(backend, upstream)
             # Record the prefix only after upstream headers prove the attempt
-            # reached a backend.  Connect failures do not pollute the trie.
-            self.router.record_prompt(prompt, backend.id, prefix_tokens)
+            # reached a prefix-cache-enabled backend.
+            if backend.prefix_cache_enabled:
+                self.router.record_prompt(prompt, backend.id, prefix_tokens)
             if upstream.status_code < 500:
                 # Dynamic health also learns from successful business traffic;
                 # a single 5xx remains request-specific and is not a health signal.
                 self.pool.mark_business_success(backend.id)
+                self.circuit.record_success(backend.id)
 
             content_type = upstream.headers.get("content-type", "")
             if upstream.status_code >= 500:
                 # A business 5xx is request-specific; it is not a health failure.
                 self.metrics.upstream_errors.labels(backend.id, "http_status").inc()
+                self.circuit.record_error(backend.id)
 
             if "text/event-stream" in content_type.lower():
                 state = _StreamState()
@@ -894,9 +1155,8 @@ class Proxy:
                     if upstream is not None:
                         await self._aclose(upstream)
 
-    async def _read_body_limited(self, request: Request) -> bytes:
+    async def _read_body_limited(self, request: Request, limit: int) -> bytes:
         """Read a request body without buffering more than the configured cap."""
-        limit = self.config.max_request_body_bytes
         chunks: list[bytes] = []
         total = 0
         async for chunk in request.stream():
@@ -906,21 +1166,46 @@ class Proxy:
             chunks.append(chunk)
         return b"".join(chunks)
 
+    def _observe_rate_limit(self, backend: Backend, upstream: httpx.Response) -> None:
+        remaining, retry_after = _parse_rate_limit_headers(upstream.headers)
+        if upstream.status_code == 429:
+            self.metrics.upstream_rate_limited.labels(backend.provider_id).inc()
+            self.admission.record_provider_rate_limit(
+                backend.provider_id,
+                remaining_requests=0,
+                retry_after_s=retry_after if retry_after is not None else 5.0,
+            )
+        elif remaining == 0:
+            self.metrics.upstream_rate_limited.labels(backend.provider_id).inc()
+            self.admission.record_provider_rate_limit(
+                backend.provider_id,
+                remaining_requests=0,
+                retry_after_s=retry_after,
+            )
+
     async def _acquire(
         self,
         request: Request,
         route: str,
         backend: Backend,
         request_deadline: float,
+        *,
+        priority: int = 0,
     ) -> AdmissionTicket:
         if time.perf_counter() >= request_deadline:
             raise AdmissionDeadlineExceeded(
                 backend.id, "request deadline expired before admission"
             )
-        ticket = self.admission.try_acquire(backend.id)
+        ticket = self.admission.try_acquire(backend.id, priority=priority)
         if ticket is None:
+            if self.admission.is_provider_rate_limited(backend.id):
+                self.metrics.rpm_paced.labels(backend.provider_id).inc()
             ticket = await acquire_with_disconnect(
-                self.admission, request, backend.id, deadline_at=request_deadline
+                self.admission,
+                request,
+                backend.id,
+                deadline_at=request_deadline,
+                priority=priority,
             )
         try:
             self.metrics.admission_admitted.labels(backend.id).inc()
@@ -1215,7 +1500,9 @@ class Proxy:
         if obj is None:
             return first_content_seen
         if not first_content_seen and first_content(obj) is not None:
-            self.metrics.ttft.labels(backend.id).observe(time.perf_counter() - started)
+            ttft_s = time.perf_counter() - started
+            self.metrics.ttft.labels(backend.id).observe(ttft_s)
+            self.circuit.record_ttft(backend.id, ttft_s * 1000.0)
             first_content_seen = True
         self._observe_timings(backend, obj, prompt, prefix_tokens)
         return first_content_seen
@@ -1243,25 +1530,29 @@ class Proxy:
         prompt: str | None = None,
         prefix_tokens=None,
     ) -> None:
-        if not isinstance(obj, dict):
+        obs = extract_usage_observation(
+            obj, cache_evidence_mode=backend.cache_evidence_mode
+        )
+        if obs is None:
             return
-        timings = obj.get("timings")
-        if not isinstance(timings, dict):
-            return
-        cached = timings.get("cache_n")
-        fresh = timings.get("prompt_n")
-        if type(cached) is int and type(fresh) is int and cached >= 0 and fresh >= 0:
-            try:
+        try:
+            cached = obs.cached_tokens or 0
+            fresh = obs.fresh_prompt_tokens or 0
+            if cached or fresh:
                 self.metrics.observe_usage(backend.id, cached, fresh)
+            if obs.cost is not None:
+                self.metrics.observe_cost(backend.id, obs.cost)
+            if obs.cached_tokens is not None:
                 self.metrics.cache_evidence.labels(
-                    backend.id, "hit" if cached > 0 else "miss"
+                    backend.id, "hit" if obs.cached_tokens > 0 else "miss"
                 ).inc()
-                self.router.record_cache_result(
-                    prompt, backend.id, cached, prefix_tokens
-                )
-            except Exception:
-                # Upstream usage is optional telemetry, never response control.
-                logger.exception("cannot observe upstream usage backend=%s", backend.id)
+                if backend.prefix_cache_enabled:
+                    self.router.record_cache_result(
+                        prompt, backend.id, obs.cached_tokens, prefix_tokens
+                    )
+        except Exception:
+            # Upstream usage is optional telemetry, never response control.
+            logger.exception("cannot observe upstream usage backend=%s", backend.id)
 
     async def _aclose(self, upstream: httpx.Response) -> None:
         async def close() -> None:
@@ -1277,6 +1568,17 @@ class Proxy:
             if request_deadline <= execution_deadline
             else "execution_timeout"
         )
+
+    def _rpm_saturated_ids(self) -> set[str]:
+        threshold_ms = self.config.rpm_overflow_wait_ms
+        if threshold_ms <= 0 or not self.config.hybrid_topology:
+            return set()
+        return {
+            backend.id
+            for backend in self.pool.backends
+            if self.admission.estimated_provider_wait_s(backend.id) * 1000.0
+            > threshold_ms
+        }
 
     def _backend_loads(self) -> dict[str, int]:
         stats = self.admission.stats()
@@ -1300,11 +1602,16 @@ class Proxy:
         self.metrics.peak_in_flight.set(stats.peak_active)
         self.metrics.peak_queue_depth.set(stats.peak_queued)
 
-    def _upstream_headers(self, request: Request) -> dict[str, str]:
+    def _upstream_headers(
+        self, request: Request, backend: Backend | None = None
+    ) -> dict[str, str]:
+        strip_auth = backend is not None and bool(backend.auth_env_var)
         headers: dict[str, str] = {}
         for key, value in request.headers.items():
             lowered = key.lower()
             if lowered in HOP_BY_HOP or lowered in INTERNAL_HEADERS:
+                continue
+            if strip_auth and lowered == "authorization":
                 continue
             headers[key] = value
         # Keep SSE bytes opaque: no compression and no automatic decoding.
@@ -1314,14 +1621,19 @@ class Proxy:
             headers[REQUEST_ID_HEADER] = request_id
         return headers
 
-    def _upstream_path(self, request: Request, route: str) -> str:
+    def _upstream_path(
+        self, request: Request, route: str, backend: Backend | None = None
+    ) -> str:
+        query = request.scope.get("query_string", b"").decode("ascii")
+        if backend is not None:
+            return backend.upstream_path_for(route, query)
         path = {
             "completion": "/completion",
             "chat_completions": "/v1/chat/completions",
             "v1_completions": "/v1/completions",
             "v1_embeddings": "/v1/embeddings",
+            "images_generations": "/v1/images/generations",
         }[route]
-        query = request.scope.get("query_string", b"").decode("ascii")
         if query:
             path = f"{path}?{query}"
         return path

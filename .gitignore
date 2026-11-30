@@ -13,6 +13,7 @@ htmlcov/
 
 # Local configuration and credentials. Keep published examples visible.
 /config.toml
+/config.hybrid.toml
 /config.local*.toml
 /config.*.local.toml
 /config.secrets*.toml

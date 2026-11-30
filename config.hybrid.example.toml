@@ -1,0 +1,153 @@
+# Hybrid local + cloud OpenAI-compatible gateway configuration (v0.3+).
+# Copy to config.hybrid.toml, set auth_env_var to your environment variable
+# name, and run:
+#   uv run --locked python -m gateway --config config.hybrid.toml
+
+[server]
+host = "localhost"
+port = 18080
+strategy = "kv_cache_aware"
+health_interval_s = 5.0
+upstream_timeout_s = 300.0
+upstream_connect_timeout_s = 5.0
+max_connections_per_backend = 64
+max_keepalive_connections = 16
+max_request_body_bytes = 1048576
+# Vision / OCR / image generation requests may carry larger payloads (10 MiB).
+max_multimodal_body_bytes = 10485760
+drain_timeout_s = 30.0
+shutdown_timeout_s = 10.0
+
+[admission]
+enabled = true
+# Global cap across all providers (e.g. local 8 + cloud shared 20 = 28).
+max_in_flight = 28
+max_queue_size = 64
+queue_timeout_ms = 3000
+
+[prefix]
+chunk_chars = 128
+min_match_chars = 128
+max_nodes = 100000
+ttl_seconds = 900
+load_overflow_threshold = 4
+
+[deadline]
+request_timeout_ms = 90000
+execution_timeout_ms = 60000
+
+[retry]
+max_retries = 1
+
+[health]
+failure_threshold = 2
+success_threshold = 2
+timeout_s = 2.0
+
+# ----------------------------------------------------------------------
+# Physical upstream providers (own connection pools and shared quotas)
+# ----------------------------------------------------------------------
+[[providers]]
+id = "cloud-main"
+protocol = "openai_compat"
+url = "https://api.example.com/v1"
+# Set this to the environment variable name holding your Bearer credential:
+# auth_env_var = "CLOUD_PROVIDER_CREDENTIAL"
+# Shared concurrency & window rate limit observed via bench/probe_provider.py.
+max_in_flight = 20
+rpm_limit = 20
+health_mode = "passive_only"
+inject_stream_include_usage = true
+cache_evidence_mode = "explicit"
+
+[[providers]]
+id = "local-m4-a"
+protocol = "llama_cpp"
+url = "http://localhost:18090"
+max_in_flight = 4
+health_mode = "active_http"
+
+[[providers]]
+id = "local-m4-b"
+protocol = "llama_cpp"
+url = "http://localhost:18091"
+max_in_flight = 4
+health_mode = "active_http"
+
+# ----------------------------------------------------------------------
+# Routable logical model targets (capability & bulkhead isolation)
+# ----------------------------------------------------------------------
+[[targets]]
+id = "local-a:fast"
+logical_model = "local-fast"
+provider_id = "local-m4-a"
+tier = "local"
+max_in_flight = 4
+
+[[targets]]
+id = "local-b:fast"
+logical_model = "local-fast"
+provider_id = "local-m4-b"
+tier = "local"
+max_in_flight = 4
+
+[[targets]]
+id = "cloud:qwen3.8-chat"
+logical_model = "cloud-chat"
+provider_id = "cloud-main"
+upstream_model = "qwen3.8-chat"
+tier = "chat"
+
+[[targets]]
+id = "cloud:deepseek-flash-2"
+logical_model = "cloud-fast"
+provider_id = "cloud-main"
+upstream_model = "deepseek-flash-2"
+tier = "fast"
+
+[[targets]]
+id = "cloud:qwen3.8-reasoner"
+logical_model = "cloud-reasoning"
+provider_id = "cloud-main"
+upstream_model = "qwen3.8-reasoner"
+tier = "reasoning"
+execution_timeout_ms = 90000
+
+[[targets]]
+id = "cloud:deepseek-v4-pro"
+logical_model = "deepseek-v4-pro"
+provider_id = "cloud-main"
+upstream_model = "deepseek-v4-pro"
+tier = "reasoning"
+execution_timeout_ms = 90000
+
+# Bulkhead-isolated OCR target: capped at 4 inside cloud-main's 20 cap.
+[[targets]]
+id = "cloud:unlimited-ocr"
+logical_model = "unlimited-ocr"
+provider_id = "cloud-main"
+upstream_model = "unlimited-ocr"
+tier = "ocr"
+capabilities = ["vision", "ocr"]
+prefix_cache_enabled = false
+max_in_flight = 4
+
+# Bulkhead-isolated image generation target: capped at 2 inside cloud-main's 20 cap.
+[[targets]]
+id = "cloud:qwen-image-2.1"
+logical_model = "qwen-image-2.1"
+provider_id = "cloud-main"
+upstream_model = "qwen-image-2.1"
+tier = "image_gen"
+supported_routes = ["images_generations"]
+capabilities = ["image_generation"]
+prefix_cache_enabled = false
+max_in_flight = 2
+execution_timeout_ms = 120000
+
+# ----------------------------------------------------------------------
+# Cross-model fallback chains (capability isolation still enforced)
+# ----------------------------------------------------------------------
+[routing.fallbacks]
+local-fast = ["cloud-fast", "cloud-chat"]
+cloud-fast = ["cloud-chat"]

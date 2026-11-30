@@ -2,6 +2,13 @@
 
 Configuration is a TOML file.  Validation happens eagerly at startup so a
 misconfigured pool fails before the server accepts traffic.
+
+Supports both:
+* Legacy single-pool ``[[backends]]`` (v0.1/v0.2), normalized automatically into
+  1:1 ``UpstreamProviderConfig`` + ``ModelTargetConfig`` entries.
+* Hybrid v0.3+ ``[[providers]]`` + ``[[targets]]`` + ``[routing.fallbacks]``,
+  supporting shared provider concurrency caps, model-aware routing, and
+  multimodal/specialized capability isolation.
 """
 from __future__ import annotations
 
@@ -10,6 +17,19 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Mapping
 from urllib.parse import urlparse
+
+from .models import (
+    CACHE_EVIDENCE_EXPLICIT,
+    DEFAULT_OPENAI_TEXT_ROUTES,
+    DEFAULT_TEXT_ROUTES,
+    HEALTH_MODE_ACTIVE,
+    HEALTH_MODE_PASSIVE,
+    PROTOCOL_LLAMA_CPP,
+    PROTOCOL_OPENAI_COMPAT,
+    ROUTE_IMAGES_GENERATIONS,
+    ModelTargetConfig,
+    UpstreamProviderConfig,
+)
 
 ROUND_ROBIN = "round_robin"
 SESSION_AFFINITY = "session_affinity"
@@ -249,7 +269,7 @@ class AdminConfig:
 
 @dataclass(frozen=True)
 class GatewayConfig:
-    backends: tuple[BackendConfig, ...]
+    backends: tuple[BackendConfig, ...] = ()
     host: str = "127.0.0.1"
     port: int = 18080
     strategy: str = SESSION_AFFINITY
@@ -259,6 +279,7 @@ class GatewayConfig:
     max_connections_per_backend: int = 64
     max_keepalive_connections: int = 16
     max_request_body_bytes: int = 1_048_576
+    max_multimodal_body_bytes: int = 10_485_760
     drain_timeout_s: float = 30.0
     shutdown_timeout_s: float = 10.0
     admission: AdmissionConfig = field(default_factory=AdmissionConfig)
@@ -267,10 +288,111 @@ class GatewayConfig:
     retry: RetryConfig = field(default_factory=RetryConfig)
     health: HealthConfig = field(default_factory=HealthConfig)
     admin: AdminConfig = field(default_factory=AdminConfig)
+    providers: tuple[UpstreamProviderConfig, ...] = ()
+    targets: tuple[ModelTargetConfig, ...] = ()
+    fallbacks: tuple[tuple[str, tuple[str, ...]], ...] = ()
+    rpm_overflow_wait_ms: int = 3000
+    hybrid_topology: bool = False
 
     def __post_init__(self) -> None:
-        if not self.backends:
+        if not self.backends and not (self.providers or self.targets):
             raise ConfigError("at least one backend must be configured")
+
+        if self.providers or self.targets:
+            if not self.providers or not self.targets:
+                raise ConfigError(
+                    "both [[providers]] and [[targets]] must be configured together"
+                )
+            provider_seen: dict[str, UpstreamProviderConfig] = {}
+            for provider in self.providers:
+                if provider.id in provider_seen:
+                    raise ConfigError(f"duplicate provider id: {provider.id!r}")
+                provider_seen[provider.id] = provider
+                if (
+                    provider.max_in_flight is not None
+                    and provider.max_in_flight > self.admission.max_in_flight
+                ):
+                    raise ConfigError(
+                        f"provider {provider.id!r} max_in_flight={provider.max_in_flight} "
+                        f"exceeds admission.max_in_flight={self.admission.max_in_flight}"
+                    )
+            target_seen: set[str] = set()
+            logical_models: set[str] = set()
+            synthesized_backends: list[BackendConfig] = []
+            for target in self.targets:
+                if target.id in target_seen:
+                    raise ConfigError(f"duplicate target id: {target.id!r}")
+                if target.provider_id not in provider_seen:
+                    raise ConfigError(
+                        f"target {target.id!r} references unknown provider: "
+                        f"{target.provider_id!r}"
+                    )
+                provider = provider_seen[target.provider_id]
+                provider_cap = (
+                    provider.max_in_flight
+                    if provider.max_in_flight is not None
+                    else self.admission.max_in_flight
+                )
+                if target.max_in_flight is not None and target.max_in_flight > provider_cap:
+                    raise ConfigError(
+                        f"target {target.id!r} max_in_flight={target.max_in_flight} "
+                        f"exceeds provider {provider.id!r} cap={provider_cap}"
+                    )
+                target_seen.add(target.id)
+                logical_models.add(target.logical_model)
+                synthesized_backends.append(BackendConfig(id=target.id, url=provider.url))
+            if not self.backends:
+                object.__setattr__(self, "backends", tuple(synthesized_backends))
+            object.__setattr__(self, "hybrid_topology", True)
+            for source_model, fallback_chain in self.fallbacks:
+                if source_model not in logical_models:
+                    raise ConfigError(
+                        f"routing.fallbacks references unknown source model: {source_model!r}"
+                    )
+                for dest_model in fallback_chain:
+                    if dest_model not in logical_models:
+                        raise ConfigError(
+                            f"routing.fallbacks.{source_model} references unknown "
+                            f"target model: {dest_model!r}"
+                        )
+                    if dest_model == source_model:
+                        raise ConfigError(
+                            f"routing.fallbacks.{source_model} must not reference itself"
+                        )
+        else:
+            seen_legacy: set[str] = set()
+            norm_providers: list[UpstreamProviderConfig] = []
+            norm_targets: list[ModelTargetConfig] = []
+            for backend in self.backends:
+                if backend.id in seen_legacy:
+                    raise ConfigError(f"duplicate backend id: {backend.id!r}")
+                seen_legacy.add(backend.id)
+                limit = self.admission.limit_for(backend.id)
+                norm_providers.append(
+                    UpstreamProviderConfig(
+                        id=backend.id,
+                        url=backend.url,
+                        protocol=PROTOCOL_LLAMA_CPP,
+                        max_in_flight=min(limit, self.admission.max_in_flight),
+                        health_mode=HEALTH_MODE_ACTIVE,
+                        cache_evidence_mode=CACHE_EVIDENCE_EXPLICIT,
+                    )
+                )
+                norm_targets.append(
+                    ModelTargetConfig(
+                        id=backend.id,
+                        logical_model="default",
+                        provider_id=backend.id,
+                        tier="local",
+                        supported_routes=DEFAULT_TEXT_ROUTES,
+                        capabilities=frozenset({"text", "tools"}),
+                        prefix_cache_enabled=True,
+                        max_in_flight=min(limit, self.admission.max_in_flight),
+                    )
+                )
+            object.__setattr__(self, "providers", tuple(norm_providers))
+            object.__setattr__(self, "targets", tuple(norm_targets))
+
         seen: set[str] = set()
         for backend in self.backends:
             if backend.id in seen:
@@ -312,6 +434,22 @@ class GatewayConfig:
             or self.max_request_body_bytes < 1
         ):
             raise ConfigError("max_request_body_bytes must be a positive integer")
+        if (
+            isinstance(self.max_multimodal_body_bytes, bool)
+            or not isinstance(self.max_multimodal_body_bytes, int)
+            or self.max_multimodal_body_bytes < self.max_request_body_bytes
+        ):
+            raise ConfigError(
+                "max_multimodal_body_bytes must be an integer >= max_request_body_bytes"
+            )
+        if (
+            isinstance(self.rpm_overflow_wait_ms, bool)
+            or not isinstance(self.rpm_overflow_wait_ms, int)
+            or self.rpm_overflow_wait_ms < 0
+        ):
+            raise ConfigError(
+                "routing.rpm_overflow_wait_ms must be a non-negative integer"
+            )
         for key in ("drain_timeout_s", "shutdown_timeout_s"):
             value = getattr(self, key)
             if isinstance(value, bool) or not isinstance(value, (int, float)):
@@ -329,6 +467,211 @@ class GatewayConfig:
                     f"admission.max_in_flight={self.admission.max_in_flight}"
                 )
 
+    @property
+    def provider_map(self) -> dict[str, UpstreamProviderConfig]:
+        return {p.id: p for p in self.providers}
+
+    @property
+    def target_map(self) -> dict[str, ModelTargetConfig]:
+        return {t.id: t for t in self.targets}
+
+    @property
+    def provider_by_target(self) -> dict[str, str]:
+        return {t.id: t.provider_id for t in self.targets}
+
+    @property
+    def provider_limits(self) -> dict[str, int]:
+        return {
+            p.id: (
+                p.max_in_flight
+                if p.max_in_flight is not None
+                else self.admission.max_in_flight
+            )
+            for p in self.providers
+        }
+
+    @property
+    def provider_rpm_limits(self) -> dict[str, int]:
+        return {
+            p.id: p.rpm_limit
+            for p in self.providers
+            if p.rpm_limit is not None
+        }
+
+    @property
+    def target_limits(self) -> dict[str, int]:
+        p_limits = self.provider_limits
+        return {
+            t.id: (
+                t.max_in_flight
+                if t.max_in_flight is not None
+                else min(self.admission.limit_for(t.id), p_limits[t.provider_id])
+            )
+            for t in self.targets
+        }
+
+    @property
+    def fallback_map(self) -> dict[str, tuple[str, ...]]:
+        return dict(self.fallbacks)
+
+
+def _default_routes_for_target(protocol: str, tier: str) -> frozenset[str]:
+    if tier == "image_gen":
+        return frozenset({ROUTE_IMAGES_GENERATIONS})
+    if protocol == PROTOCOL_OPENAI_COMPAT:
+        return DEFAULT_OPENAI_TEXT_ROUTES
+    return DEFAULT_TEXT_ROUTES
+
+
+def _default_capabilities_for_tier(tier: str) -> frozenset[str]:
+    if tier == "image_gen":
+        return frozenset({"image_generation"})
+    if tier == "ocr":
+        return frozenset({"vision", "ocr"})
+    if tier == "reasoning":
+        return frozenset({"text", "reasoning", "tools"})
+    return frozenset({"text", "tools"})
+
+
+def _parse_providers_and_targets(
+    raw_providers: Any, raw_targets: Any
+) -> tuple[tuple[UpstreamProviderConfig, ...], tuple[ModelTargetConfig, ...]]:
+    if not isinstance(raw_providers, list) or not raw_providers:
+        raise ConfigError("at least one [[providers]] entry is required")
+    if not isinstance(raw_targets, list) or not raw_targets:
+        raise ConfigError("at least one [[targets]] entry is required")
+
+    providers: list[UpstreamProviderConfig] = []
+    allowed_provider_keys = {
+        "id",
+        "url",
+        "protocol",
+        "auth_env_var",
+        "max_in_flight",
+        "rpm_limit",
+        "health_mode",
+        "health_path",
+        "inject_stream_include_usage",
+        "cache_evidence_mode",
+    }
+    provider_protocols: dict[str, str] = {}
+    for index, item in enumerate(raw_providers):
+        if not isinstance(item, Mapping):
+            raise ConfigError(f"providers[{index}] must be a table")
+        unknown = set(item) - allowed_provider_keys
+        if unknown:
+            raise ConfigError(
+                f"providers[{index}] unknown keys: {', '.join(sorted(unknown))}"
+            )
+        try:
+            pid = item["id"]
+            url = item["url"]
+        except KeyError as exc:
+            raise ConfigError(f"providers[{index}] is missing {exc.args[0]!r}") from None
+        protocol = item.get("protocol", PROTOCOL_LLAMA_CPP)
+        default_health = (
+            HEALTH_MODE_PASSIVE
+            if protocol == PROTOCOL_OPENAI_COMPAT
+            else HEALTH_MODE_ACTIVE
+        )
+        try:
+            provider = UpstreamProviderConfig(
+                id=pid,
+                url=url,
+                protocol=protocol,
+                auth_env_var=item.get("auth_env_var"),
+                max_in_flight=item.get("max_in_flight"),
+                rpm_limit=item.get("rpm_limit"),
+                health_mode=item.get("health_mode", default_health),
+                health_path=item.get("health_path", "/health"),
+                inject_stream_include_usage=item.get(
+                    "inject_stream_include_usage", False
+                ),
+                cache_evidence_mode=item.get(
+                    "cache_evidence_mode", CACHE_EVIDENCE_EXPLICIT
+                ),
+            )
+        except ValueError as exc:
+            raise ConfigError(str(exc)) from None
+        providers.append(provider)
+        provider_protocols[provider.id] = provider.protocol
+
+    targets: list[ModelTargetConfig] = []
+    allowed_target_keys = {
+        "id",
+        "logical_model",
+        "provider_id",
+        "upstream_model",
+        "tier",
+        "supported_routes",
+        "capabilities",
+        "prefix_cache_enabled",
+        "max_in_flight",
+        "execution_timeout_ms",
+        "weight",
+    }
+    for index, item in enumerate(raw_targets):
+        if not isinstance(item, Mapping):
+            raise ConfigError(f"targets[{index}] must be a table")
+        unknown = set(item) - allowed_target_keys
+        if unknown:
+            raise ConfigError(
+                f"targets[{index}] unknown keys: {', '.join(sorted(unknown))}"
+            )
+        try:
+            tid = item["id"]
+            logical_model = item["logical_model"]
+            provider_id = item["provider_id"]
+        except KeyError as exc:
+            raise ConfigError(f"targets[{index}] is missing {exc.args[0]!r}") from None
+        tier = item.get("tier", "chat")
+        protocol = provider_protocols.get(provider_id, PROTOCOL_LLAMA_CPP)
+        raw_routes = item.get("supported_routes")
+        if raw_routes is None:
+            routes = _default_routes_for_target(protocol, tier)
+        else:
+            if not isinstance(raw_routes, list) or not all(
+                isinstance(r, str) for r in raw_routes
+            ):
+                raise ConfigError(
+                    f"targets[{index}].supported_routes must be a list of strings"
+                )
+            routes = frozenset(raw_routes)
+        raw_caps = item.get("capabilities")
+        if raw_caps is None:
+            caps = _default_capabilities_for_tier(tier)
+        else:
+            if not isinstance(raw_caps, list) or not all(
+                isinstance(c, str) and c for c in raw_caps
+            ):
+                raise ConfigError(
+                    f"targets[{index}].capabilities must be a list of non-empty strings"
+                )
+            caps = frozenset(raw_caps)
+        default_prefix_enabled = tier not in ("image_gen", "ocr")
+        try:
+            targets.append(
+                ModelTargetConfig(
+                    id=tid,
+                    logical_model=logical_model,
+                    provider_id=provider_id,
+                    upstream_model=item.get("upstream_model"),
+                    tier=tier,
+                    supported_routes=routes,
+                    capabilities=caps,
+                    prefix_cache_enabled=item.get(
+                        "prefix_cache_enabled", default_prefix_enabled
+                    ),
+                    max_in_flight=item.get("max_in_flight"),
+                    execution_timeout_ms=item.get("execution_timeout_ms"),
+                    weight=item.get("weight", 1.0),
+                )
+            )
+        except ValueError as exc:
+            raise ConfigError(str(exc)) from None
+
+    return tuple(providers), tuple(targets)
+
 
 def config_from_mapping(data: Mapping[str, Any]) -> GatewayConfig:
     """Build a validated config from a mapping (the parsed TOML document)."""
@@ -339,18 +682,35 @@ def config_from_mapping(data: Mapping[str, Any]) -> GatewayConfig:
     if not isinstance(server, Mapping):
         raise ConfigError("[server] must be a table")
 
-    raw_backends = data.get("backends")
-    if not isinstance(raw_backends, list) or not raw_backends:
-        raise ConfigError("at least one [[backends]] entry is required")
+    has_legacy = "backends" in data and data.get("backends") is not None
+    has_hybrid = ("providers" in data and data.get("providers") is not None) or (
+        "targets" in data and data.get("targets") is not None
+    )
+    if has_legacy and has_hybrid:
+        raise ConfigError(
+            "cannot mix legacy [[backends]] with [[providers]]/[[targets]]"
+        )
 
     backends: list[BackendConfig] = []
-    for index, item in enumerate(raw_backends):
-        if not isinstance(item, Mapping):
-            raise ConfigError(f"backends[{index}] must be a table")
-        try:
-            backends.append(BackendConfig(id=item["id"], url=item["url"]))
-        except KeyError as exc:
-            raise ConfigError(f"backends[{index}] is missing {exc.args[0]!r}") from None
+    providers: tuple[UpstreamProviderConfig, ...] = ()
+    targets: tuple[ModelTargetConfig, ...] = ()
+    if has_hybrid:
+        providers, targets = _parse_providers_and_targets(
+            data.get("providers"), data.get("targets")
+        )
+    else:
+        raw_backends = data.get("backends")
+        if not isinstance(raw_backends, list) or not raw_backends:
+            raise ConfigError("at least one [[backends]] entry is required")
+        for index, item in enumerate(raw_backends):
+            if not isinstance(item, Mapping):
+                raise ConfigError(f"backends[{index}] must be a table")
+            try:
+                backends.append(BackendConfig(id=item["id"], url=item["url"]))
+            except KeyError as exc:
+                raise ConfigError(
+                    f"backends[{index}] is missing {exc.args[0]!r}"
+                ) from None
 
     def number(table: Mapping[str, Any], key: str, default: Any) -> Any:
         value = table.get(key, default)
@@ -526,6 +886,35 @@ def config_from_mapping(data: Mapping[str, Any]) -> GatewayConfig:
         token = None
     admin = AdminConfig(token=token)
 
+    routing_data = data.get("routing", {})
+    if not isinstance(routing_data, Mapping):
+        raise ConfigError("[routing] must be a table")
+    unknown_routing = set(routing_data) - {"fallbacks", "rpm_overflow_wait_ms"}
+    if unknown_routing:
+        raise ConfigError(
+            "unknown routing keys: " + ", ".join(sorted(unknown_routing))
+        )
+    rpm_overflow_wait_ms = integer(
+        routing_data, "rpm_overflow_wait_ms", 3000, "routing"
+    )
+    raw_fallbacks = routing_data.get("fallbacks", {})
+    if not isinstance(raw_fallbacks, Mapping):
+        raise ConfigError("[routing.fallbacks] must be a table")
+    fallbacks: list[tuple[str, tuple[str, ...]]] = []
+    for source_model, chain in sorted(raw_fallbacks.items()):
+        if not isinstance(source_model, str) or not source_model:
+            raise ConfigError("routing.fallbacks keys must be non-empty strings")
+        if not isinstance(chain, list) or not chain or not all(
+            isinstance(item, str) and item for item in chain
+        ):
+            raise ConfigError(
+                f"routing.fallbacks.{source_model} must be a non-empty list of model names"
+            )
+        fallbacks.append((source_model, tuple(chain)))
+
+    max_body = server_integer("max_request_body_bytes", 1_048_576)
+    max_mm_body = server_integer("max_multimodal_body_bytes", max(10_485_760, max_body))
+
     return GatewayConfig(
         backends=tuple(backends),
         host=str(server.get("host", "127.0.0.1")),
@@ -536,7 +925,8 @@ def config_from_mapping(data: Mapping[str, Any]) -> GatewayConfig:
         upstream_connect_timeout_s=float(number(server, "upstream_connect_timeout_s", 5.0)),
         max_connections_per_backend=server_integer("max_connections_per_backend", 64),
         max_keepalive_connections=server_integer("max_keepalive_connections", 16),
-        max_request_body_bytes=server_integer("max_request_body_bytes", 1_048_576),
+        max_request_body_bytes=max_body,
+        max_multimodal_body_bytes=max_mm_body,
         drain_timeout_s=float_number(server, "drain_timeout_s", 30.0, "server"),
         shutdown_timeout_s=float_number(
             server, "shutdown_timeout_s", 10.0, "server"
@@ -547,6 +937,10 @@ def config_from_mapping(data: Mapping[str, Any]) -> GatewayConfig:
         retry=retry,
         health=health,
         admin=admin,
+        providers=providers,
+        targets=targets,
+        fallbacks=tuple(fallbacks),
+        rpm_overflow_wait_ms=rpm_overflow_wait_ms,
     )
 
 

@@ -2,8 +2,8 @@
 
 Every label set is bounded:
 
-* ``route`` is one of the two proxy routes, never a raw URL.
-* ``backend`` is a configured backend id.
+* ``route`` is one of the configured proxy routes, never a raw URL.
+* ``backend`` is a configured backend/target id.
 * ``status`` is an HTTP status code.
 * No session id, prompt text, header value or client address is ever a label.
 """
@@ -207,13 +207,13 @@ class Metrics:
         )
         self.prompt_tokens_cached = Counter(
             "gateway_prompt_tokens_cached_total",
-            "Prompt tokens reported as cache hits in llama.cpp timings.",
+            "Prompt tokens reported as cache hits in upstream timings or usage.",
             ["backend"],
             registry=self.registry,
         )
         self.prompt_tokens_fresh = Counter(
             "gateway_prompt_tokens_fresh_total",
-            "Prompt tokens that required fresh prefill in llama.cpp timings.",
+            "Prompt tokens that required fresh prefill in upstream timings or usage.",
             ["backend"],
             registry=self.registry,
         )
@@ -239,7 +239,7 @@ class Metrics:
         )
         self.cache_evidence = Counter(
             "gateway_cache_evidence_total",
-            "Observed llama.cpp cache feedback by backend and result.",
+            "Observed upstream cache feedback by backend and result.",
             ["backend", "result"],
             registry=self.registry,
         )
@@ -296,8 +296,32 @@ class Metrics:
         )
         self.prompt_tokens = Counter(
             "gateway_prompt_tokens_total",
-            "Prompt tokens seen in llama.cpp timings (cache hits plus fresh prefill).",
+            "Prompt tokens seen in upstream timings or usage (cache hits plus fresh prefill).",
             ["backend"],
+            registry=self.registry,
+        )
+        self.upstream_cost = Counter(
+            "gateway_upstream_cost_total",
+            "Observed upstream usage.cost reported by OpenAI-compatible providers.",
+            ["backend"],
+            registry=self.registry,
+        )
+        self.model_fallbacks = Counter(
+            "gateway_model_fallbacks_total",
+            "Requests routed to a fallback logical model target.",
+            ["from_model", "to_backend"],
+            registry=self.registry,
+        )
+        self.upstream_rate_limited = Counter(
+            "gateway_upstream_rate_limited_total",
+            "Upstream HTTP 429 or zero-remaining rate-limit signals observed per provider.",
+            ["provider"],
+            registry=self.registry,
+        )
+        self.rpm_paced = Counter(
+            "gateway_admission_rpm_paced_total",
+            "Requests queued by the provider RPM pacer instead of hitting upstream 429.",
+            ["provider"],
             registry=self.registry,
         )
 
@@ -308,6 +332,10 @@ class Metrics:
             self.prompt_tokens_fresh.labels(backend_id).inc(fresh)
         if cached or fresh:
             self.prompt_tokens.labels(backend_id).inc(cached + fresh)
+
+    def observe_cost(self, backend_id: str, cost: float) -> None:
+        if cost > 0:
+            self.upstream_cost.labels(backend_id).inc(cost)
 
     def sync_prefix_stats(self, stats) -> None:
         """Mirror trie gauges into Prometheus metrics.
