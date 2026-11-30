@@ -1,7 +1,7 @@
 [project]
 name = "agent-gateway"
-version = "0.2.0"
-description = "Session-aware inference gateway for local llama.cpp backends"
+version = "0.5.0"
+description = "Agent-aware hybrid inference gateway for local llama.cpp/Ollama and OpenAI-compatible cloud providers"
 readme = "README.md"
 requires-python = ">=3.11"
 license = { text = "MIT" }

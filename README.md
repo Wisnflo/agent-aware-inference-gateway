@@ -101,6 +101,29 @@ uv run --locked pytest -q -m real_backend
 
 测试通过只覆盖相应用例。网关任务结束、上游连接关闭和推理引擎内部停止计算是不同层次；当前证据不证明所有内部 KV 或 slot 操作均已取消。
 
+## 混部实测消融结果（v0.3–v0.4）
+
+在 MacBook Air M4（24 GB，双本地 Ollama `openbmb/minicpm5-2b:2b` 实例）+ 云端 OpenAI 兼容聚合 API（20 并发 / 20 RPM 双限流）上，通过 `bench/run_agent_bench.py` 跑出的真实多轮 Agent 轨迹量化对比如下（完整实验口径与原始结果见 [v0.4 消融报告](docs/benchmarks-v0.4.md)）：
+
+| 场景 / 策略 | HTTP 429 | 整条轨迹完成率 | SLO Goodput | TTFT p50 / p95 | 整条轨迹 p95 | 有效缓存命中率 | 真实账单成本 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| **W1 云端 `v0.3` 基线**（仅并发准入） | `3` | `50.0%`（3/6） | `73.91%` | `1521.9 / 3615.9 ms` | `10246.2 ms`（仅 3 条） | `42.06%` | `0.026132` |
+| **W1 云端 `v0.4` RPM 整形 + 步数优先** | **`0`** | **`100.0%`**（6/6） | `91.67%` | **`1058.5`** / `42835.5 ms` | `55317.1 ms` | `48.15%` | `0.029365` |
+| **W1 `v0.4` + RPM 溢出切本地** | **`0`** | **`100.0%`**（6/6） | `79.17%` | `1310.1` / **`11745.5 ms`** | **`18988.1 ms`** | `44.76%` | `0.023351` |
+| **W4 本地+云端分级混部**（18 本地 + 6 云端思考） | **`0`** | **`100.0%`**（6/6） | **`100.0%`** | **`1115.2 / 1991.2 ms`** | **`8405.2 ms`** | **`77.85%`** | **`0.005571`**（**-81.0%**） |
+| **W2 本地双实例 KV 驱逐（`kv_cache_aware`）** | **`0`** | **`100.0%`**（6/6） | **`87.50%`** | **`717.9 / 5724.9 ms`** | `30338.7 ms` | **`79.54%`** | 本地免费 |
+
+## 一键观测栈（Docker Compose + Prometheus + Grafana）
+
+仓库内置了 `Dockerfile`、`docker-compose.yml` 与预置 Grafana Dashboard（[agent-gateway-overview.json](deploy/grafana/dashboards/agent-gateway-overview.json)），展示各目标 QPS、TTFT p50/p95、有效缓存命中率、三层舱壁并发/队列深度、RPM 整形/429/降级事件及累计上游成本：
+
+```bash
+export CLOUD_API_KEY="你的Key"
+docker compose up -d --build
+```
+
+启动后可访问 Gateway（`http://localhost:18080/health`）、Prometheus（`http://localhost:9090`）与 Grafana（`http://localhost:3000`，默认 `admin/admin`）。混部配置模板见 [config.hybrid.example.toml](config.hybrid.example.toml)，统一架构演进蓝图见 [v0.3–v0.5 架构 RFC](docs/rfc-v0.3-architecture.md)。
+
 ## Benchmark 口径
 
 ```bash

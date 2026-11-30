@@ -70,7 +70,12 @@ def create_app(config: GatewayConfig) -> Starlette:
         else None
     )
     admission = AdmissionController(
-        config.admission, [backend.id for backend in pool.backends]
+        config.admission,
+        [backend.id for backend in pool.backends],
+        provider_by_backend=config.provider_by_target,
+        provider_limits=config.provider_limits,
+        target_limits=config.target_limits,
+        provider_rpm_limits=config.provider_rpm_limits,
     )
     proxy = Proxy(
         config=config,
@@ -125,6 +130,9 @@ def create_app(config: GatewayConfig) -> Starlette:
     async def v1_embeddings(request: Request) -> Response:
         return await proxy.handle(request, route="v1_embeddings")
 
+    async def v1_images_generations(request: Request) -> Response:
+        return await proxy.handle(request, route="images_generations")
+
     async def v1_models(request: Request) -> Response:
         return await proxy.get_models(request)
 
@@ -150,7 +158,9 @@ def create_app(config: GatewayConfig) -> Starlette:
                     "queued": admission_stats.queued_total,
                     "max_in_flight": admission_stats.max_in_flight,
                     "max_queue_size": admission_stats.max_queue_size,
+                    "active_by_provider": dict(admission_stats.active_by_provider),
                 },
+                "circuit": proxy.circuit.snapshot(),
             },
             status_code=status_code,
         )
@@ -443,6 +453,7 @@ def create_app(config: GatewayConfig) -> Starlette:
             Route("/v1/chat/completions", chat_completions, methods=["POST"]),
             Route("/v1/completions", v1_completions, methods=["POST"]),
             Route("/v1/embeddings", v1_embeddings, methods=["POST"]),
+            Route("/v1/images/generations", v1_images_generations, methods=["POST"]),
             Route("/v1/models", v1_models, methods=["GET"]),
             Route("/health", health, methods=["GET"]),
             Route("/metrics", metrics_endpoint, methods=["GET"]),

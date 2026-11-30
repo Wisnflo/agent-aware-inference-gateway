@@ -115,7 +115,12 @@ def _parse_event(raw: bytes) -> SSEEvent | None:
 
 
 def first_content(obj: object) -> str | None:
-    """Return generated text from a llama.cpp or OpenAI streaming event."""
+    """Return generated text or first-token signal from llama.cpp/OpenAI SSE.
+
+    Reasoning models emit ``delta.reasoning_content`` (or ``delta.reasoning``)
+    before ``delta.content``, and Agent tool-calling turns may emit only
+    ``delta.tool_calls``.  Recognizing all three prevents TTFT undercounting.
+    """
     if not isinstance(obj, dict):
         return None
     content = obj.get("content")
@@ -127,9 +132,13 @@ def first_content(obj: object) -> str | None:
         if isinstance(choice, dict):
             delta = choice.get("delta")
             if isinstance(delta, dict):
-                text = delta.get("content")
-                if isinstance(text, str) and text:
-                    return text
+                for key in ("content", "reasoning_content", "reasoning"):
+                    text = delta.get(key)
+                    if isinstance(text, str) and text:
+                        return text
+                tool_calls = delta.get("tool_calls")
+                if isinstance(tool_calls, list) and tool_calls:
+                    return "<tool_call>"
             text = choice.get("text")
             if isinstance(text, str) and text:
                 return text

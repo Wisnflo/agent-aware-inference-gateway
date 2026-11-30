@@ -6,7 +6,7 @@ Health model:
 * runtime probes and passive transport failures require
   ``health.failure_threshold`` consecutive failures to remove a backend;
 * recovery requires ``health.success_threshold`` consecutive successful
-  ``/health`` probes;
+  ``/health`` probes (or successful business traffic for passive providers);
 * a business HTTP 5xx is *not* treated as backend death (it may be
   request-specific).  Only transport failures and failed health probes count.
 """
@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import time
 from contextlib import suppress
 from dataclasses import dataclass, field
@@ -24,6 +25,18 @@ from typing import Callable
 import httpx
 
 from .config import BackendConfig, ConfigError, GatewayConfig
+from .models import (
+    CACHE_EVIDENCE_EXPLICIT,
+    DEFAULT_TEXT_ROUTES,
+    HEALTH_MODE_ACTIVE,
+    HEALTH_MODE_PASSIVE,
+    PROTOCOL_LLAMA_CPP,
+    ROUTE_CHAT_COMPLETIONS,
+    ROUTE_COMPLETION,
+    ROUTE_IMAGES_GENERATIONS,
+    ROUTE_V1_COMPLETIONS,
+    ROUTE_V1_EMBEDDINGS,
+)
 
 logger = logging.getLogger("gateway.backends")
 
@@ -60,9 +73,43 @@ class Backend:
     last_transition_at: float | None = None
     removed_at: float | None = None
     restored_at: float | None = None
+    # v0.3 provider/target metadata (defaults preserve legacy v0.2 behavior).
+    provider_id: str = ""
+    protocol: str = PROTOCOL_LLAMA_CPP
+    auth_env_var: str | None = None
+    health_mode: str = HEALTH_MODE_ACTIVE
+    health_path: str = "/health"
+    inject_stream_include_usage: bool = False
+    cache_evidence_mode: str = CACHE_EVIDENCE_EXPLICIT
+    logical_model: str = "default"
+    upstream_model: str | None = None
+    tier: str = "local"
+    supported_routes: frozenset[str] = DEFAULT_TEXT_ROUTES
+    capabilities: frozenset[str] = frozenset({"text", "tools"})
+    prefix_cache_enabled: bool = True
+    execution_timeout_ms: int | None = None
+    weight: float = 1.0
+
+    def __post_init__(self) -> None:
+        if not self.provider_id:
+            self.provider_id = self.id
 
     def path(self, path: str) -> str:
         return f"{self.base_url}{path}"
+
+    def upstream_path_for(self, route: str, query_string: str = "") -> str:
+        raw_path = {
+            ROUTE_COMPLETION: "/completion",
+            ROUTE_CHAT_COMPLETIONS: "/v1/chat/completions",
+            ROUTE_V1_COMPLETIONS: "/v1/completions",
+            ROUTE_V1_EMBEDDINGS: "/v1/embeddings",
+            ROUTE_IMAGES_GENERATIONS: "/v1/images/generations",
+        }[route]
+        if self.base_url.endswith("/v1") and raw_path.startswith("/v1/"):
+            raw_path = raw_path[3:]
+        if query_string:
+            return f"{raw_path}?{query_string}"
+        return raw_path
 
 
 @dataclass
@@ -77,9 +124,31 @@ class BackendPool:
     _stop: asyncio.Event = field(init=False)
 
     def __post_init__(self) -> None:
-        self._backends = [
-            Backend(id=item.id, base_url=item.base_url) for item in self.config.backends
-        ]
+        providers = self.config.provider_map
+        self._backends = []
+        for target in self.config.targets:
+            provider = providers[target.provider_id]
+            self._backends.append(
+                Backend(
+                    id=target.id,
+                    base_url=provider.base_url,
+                    provider_id=provider.id,
+                    protocol=provider.protocol,
+                    auth_env_var=provider.auth_env_var,
+                    health_mode=provider.health_mode,
+                    health_path=provider.health_path,
+                    inject_stream_include_usage=provider.inject_stream_include_usage,
+                    cache_evidence_mode=provider.cache_evidence_mode,
+                    logical_model=target.logical_model,
+                    upstream_model=target.upstream_model,
+                    tier=target.tier,
+                    supported_routes=target.supported_routes,
+                    capabilities=target.capabilities,
+                    prefix_cache_enabled=target.prefix_cache_enabled,
+                    execution_timeout_ms=target.execution_timeout_ms,
+                    weight=target.weight,
+                )
+            )
         self._stop = asyncio.Event()
 
     @property
@@ -128,9 +197,24 @@ class BackendPool:
         self.on_health_change = on_health_change
         self.on_probe = on_probe
 
-    def _make_client(self, base_url: str) -> httpx.AsyncClient:
+    def _auth_headers(self, backend: Backend) -> dict[str, str]:
+        if not backend.auth_env_var:
+            return {}
+        token = os.environ.get(backend.auth_env_var, "").strip()
+        if not token:
+            logger.warning(
+                "backend %s provider %s env var %s is unset or empty",
+                backend.id,
+                backend.provider_id,
+                backend.auth_env_var,
+            )
+            return {}
+        return {"Authorization": f"Bearer {token}"}
+
+    def _make_client(self, backend: Backend) -> httpx.AsyncClient:
         return httpx.AsyncClient(
-            base_url=base_url,
+            base_url=backend.base_url,
+            headers=self._auth_headers(backend),
             limits=httpx.Limits(
                 max_connections=self.config.max_connections_per_backend,
                 max_keepalive_connections=self.config.max_keepalive_connections,
@@ -145,10 +229,11 @@ class BackendPool:
             cookies=CookieJar(policy=_NoCookiePolicy()),
         )
 
-    def _make_probe_client(self, base_url: str) -> httpx.AsyncClient:
+    def _make_probe_client(self, backend: Backend) -> httpx.AsyncClient:
         timeout = self.config.health.timeout_s
         return httpx.AsyncClient(
-            base_url=base_url,
+            base_url=backend.base_url,
+            headers=self._auth_headers(backend),
             limits=httpx.Limits(max_connections=2, max_keepalive_connections=1),
             timeout=httpx.Timeout(
                 connect=timeout,
@@ -162,9 +247,9 @@ class BackendPool:
 
     def _attach_clients(self, backend: Backend) -> None:
         if backend.client is None:
-            backend.client = self._make_client(backend.base_url)
+            backend.client = self._make_client(backend)
         if backend.probe_client is None:
-            backend.probe_client = self._make_probe_client(backend.base_url)
+            backend.probe_client = self._make_probe_client(backend)
 
     async def start(self) -> None:
         for backend in self._backends:
@@ -236,13 +321,17 @@ class BackendPool:
         )
 
     async def _probe(self, backend: Backend, startup: bool) -> None:
+        if backend.health_mode == HEALTH_MODE_PASSIVE:
+            if startup and backend.healthy is None:
+                self._record_success(backend, startup=True)
+            return
         if backend.probe_client is None:
             return
         started = time.monotonic()
         success = False
         try:
             async with asyncio.timeout(self.config.health.timeout_s):
-                response = await backend.probe_client.get("/health")
+                response = await backend.probe_client.get(backend.health_path)
             success = response.status_code == 200
             backend.last_error = None if success else f"HTTP {response.status_code}"
         except (TimeoutError, httpx.HTTPError, OSError) as exc:
@@ -326,6 +415,10 @@ class BackendPool:
             result[backend.id] = {
                 "healthy": backend.healthy,
                 "draining": backend.draining,
+                "provider_id": backend.provider_id,
+                "protocol": backend.protocol,
+                "logical_model": backend.logical_model,
+                "tier": backend.tier,
                 "last_checked_s_ago": (
                     None
                     if backend.last_checked_at is None

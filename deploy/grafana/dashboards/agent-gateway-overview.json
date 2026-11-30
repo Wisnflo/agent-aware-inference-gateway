@@ -1,0 +1,128 @@
+{
+  "annotations": { "list": [] },
+  "editable": true,
+  "fiscalYearStartMonth": 0,
+  "graphTooltip": 1,
+  "id": null,
+  "links": [],
+  "panels": [
+    {
+      "datasource": { "type": "prometheus", "uid": "Prometheus" },
+      "fieldConfig": { "defaults": { "unit": "reqps" }, "overrides": [] },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 0 },
+      "id": 1,
+      "targets": [
+        {
+          "expr": "sum by (backend, status) (rate(gateway_requests_total[1m]))",
+          "legendFormat": "{{backend}} ({{status}})",
+          "refId": "A"
+        }
+      ],
+      "title": "Request Rate by Target & Status",
+      "type": "timeseries"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "Prometheus" },
+      "fieldConfig": { "defaults": { "unit": "s" }, "overrides": [] },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 0 },
+      "id": 2,
+      "targets": [
+        {
+          "expr": "histogram_quantile(0.50, sum by (le, backend) (rate(gateway_ttft_seconds_bucket[5m])))",
+          "legendFormat": "p50 {{backend}}",
+          "refId": "A"
+        },
+        {
+          "expr": "histogram_quantile(0.95, sum by (le, backend) (rate(gateway_ttft_seconds_bucket[5m])))",
+          "legendFormat": "p95 {{backend}}",
+          "refId": "B"
+        }
+      ],
+      "title": "Streaming TTFT (p50 / p95)",
+      "type": "timeseries"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "Prometheus" },
+      "fieldConfig": { "defaults": { "unit": "percentunit", "min": 0, "max": 1 }, "overrides": [] },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 8 },
+      "id": 3,
+      "targets": [
+        {
+          "expr": "sum by (backend) (increase(gateway_prompt_tokens_cached_total[5m])) / clamp_min(sum by (backend) (increase(gateway_prompt_tokens_total[5m])), 1)",
+          "legendFormat": "{{backend}}",
+          "refId": "A"
+        }
+      ],
+      "title": "Effective Cached Prompt Token Ratio (5m)",
+      "type": "timeseries"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "Prometheus" },
+      "fieldConfig": { "defaults": { "unit": "short" }, "overrides": [] },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 8 },
+      "id": 4,
+      "targets": [
+        {
+          "expr": "gateway_in_flight",
+          "legendFormat": "in_flight {{backend}}",
+          "refId": "A"
+        },
+        {
+          "expr": "gateway_queue_depth_backend",
+          "legendFormat": "queued {{backend}}",
+          "refId": "B"
+        }
+      ],
+      "title": "In-Flight & Queue Depth by Target (Bulkhead View)",
+      "type": "timeseries"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "Prometheus" },
+      "fieldConfig": { "defaults": { "unit": "short" }, "overrides": [] },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 16 },
+      "id": 5,
+      "targets": [
+        {
+          "expr": "increase(gateway_admission_rpm_paced_total[5m])",
+          "legendFormat": "rpm_paced {{provider}}",
+          "refId": "A"
+        },
+        {
+          "expr": "increase(gateway_upstream_rate_limited_total[5m])",
+          "legendFormat": "upstream_429 {{provider}}",
+          "refId": "B"
+        },
+        {
+          "expr": "increase(gateway_model_fallbacks_total[5m])",
+          "legendFormat": "fallback {{from_model}} -> {{to_backend}}",
+          "refId": "C"
+        }
+      ],
+      "title": "RPM Pacing, Upstream 429 & Cross-Provider Fallbacks",
+      "type": "timeseries"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "Prometheus" },
+      "fieldConfig": { "defaults": { "unit": "short" }, "overrides": [] },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 16 },
+      "id": 6,
+      "targets": [
+        {
+          "expr": "sum by (backend) (gateway_upstream_cost_total)",
+          "legendFormat": "cost {{backend}}",
+          "refId": "A"
+        }
+      ],
+      "title": "Cumulative Observed Upstream Cost",
+      "type": "timeseries"
+    }
+  ],
+  "refresh": "5s",
+  "schemaVersion": 39,
+  "tags": ["inference-gateway", "llm", "agent"],
+  "templating": { "list": [] },
+  "time": { "from": "now-15m", "to": "now" },
+  "title": "Agent-Aware Inference Gateway Overview",
+  "uid": "agent-inference-gateway-v05",
+  "version": 1
+}
