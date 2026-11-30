@@ -42,3 +42,18 @@ Agent 多轮请求携带重复上下文，会话亲和可增加同一推理进�
 选择一个退出路径，在纸上列出 task、Response 和 admission ticket 的所有者，再用测试验证其结束状态。优先检查断连与响应完成同一轮发生、重试等待耗尽期限，以及响应关闭过程中再次取消。
 
 讲解 Benchmark 时重新从 raw records 计算缓存率，并同时给出 offered、completed 和错误数量。若没有重跑对应条件，直接说明该结果尚未测量，不用历史报告补数。
+
+---
+
+## v0.3–v0.5 混部架构与 AI Infra 面试深挖 Q&A
+
+| 面试高频追问 | 本项目源码与实测依据 |
+|---|---|
+| **单请求 13% 的 429 为什么会放大成 50% 的 Agent 失败？怎么解决？** | 多轮 Agent 轨迹任一步失败即整条报废（`docs/benchmarks-v0.4.md` W1 基线：20/23 轮成功但仅 3/6 轨迹完成）。通过 `admission.py` 的 **Provider 级 60s 滑动窗口 RPM 整形** + **`X-Agent-Step` 高步数优先队列**，将 429 打到 0、轨迹完成率提到 100%。 |
+| **RPM 整形把 429 打到 0 后，`p95` 排队飙到 41s 怎么破？** | 当 `admission.estimated_provider_wait_s(id) * 1000 > routing.rpm_overflow_wait_ms` 时，由 `router.py` 的 `filter_eligible_ids(..., saturated_ids=...)` 自动把溢出轮次切到同能力未饱和的本地 M4 目标（W1 实测：`queue_ms_p95` 41.4s → 0ms、轨迹 `p95` 55.3s → 19.0s、成本降 20.5%）。 |
+| **本地小模型 + 云端大模型混部，怎么量化真实收益？** | 见 `W4`（`bench/agent_workloads.py` + `docs/benchmarks-v0.4.md`）：简单步走本地 `openbmb/minicpm5-2b:2b`，规划步走云端 `qwen3.8-reasoner`，实测 SLO Goodput 达 100%、TTFT p95 从 42.8s 压到 1.99s、有效缓存命中 77.85%、真实 `usage.cost` 直降 81.0%。 |
+| **同一云端 API 挂了文本、OCR、生图 15 个模型且共享 20 并发，如何防互相拖垮？** | 两级拓扑（`UpstreamProvider` 共享配额 20 + `ModelTarget` 子上限舱壁，如 `image_gen <= 2`、`ocr <= 4`）+ `supported_routes` / `capabilities` 强隔离 + 非文本旁路前缀树与 10 MiB 分级请求体上限（`models.py`、`config.py`、`admission.py`）。 |
+| **如果后端 `/health` 仍返回 200 但 TTFT 飙到 10 秒怎么办？** | `circuit.py` 实现单事件循环同步 `BackendCircuitTracker`（EWMA TTFT 滑动平均 + 半开熔断器），连续错误或持续慢节点自动 `open` 隔离，冷却后仅放行单条探针探测恢复。 |
+| **验收时发现过哪些真实的分布式/路由 Bug？** | ① 思考模型先吐 `delta.reasoning_content` 导致旧 `sse.py` 漏统计 TTFT（已补齐 `reasoning_content` / `reasoning` / `tool_calls`）；② 多模型混部下旧 `RoundRobinRouter` 全局扫描回绕导致 26:4 流量偏斜（已改为合法子集均匀轮询）。 |
+| **单进程 Python 网关要演进到 K8s 多副本 + vLLM/SGLang 集群怎么做？** | 架构在 `models.py` 的 `TargetRuntimeState` 已预留 `engine_running_requests` / `engine_kv_cache_usage` 槽位；多副本部署可通过前置 L7 一致性哈希分片（按 `session_id` / prefix 首块路由到固定网关副本保持本地 Trie 局部性），或将 Provider 共享 RPM 计数器下沉至 Redis Lua 脚本。 |
+
