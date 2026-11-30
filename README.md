@@ -1,28 +1,26 @@
 # Agent-Aware Inference Gateway
 
-面向本地 `llama.cpp` 的 Python asyncio 推理网关，提供会话亲和、前缀/KV 缓存感知路由、有界准入和 SSE 转发。项目重点是请求从排队到结束的资源管理，以及超时、断连和后端故障下的行为验证。
+面向**本地 `llama.cpp`/Ollama + 云端 OpenAI 兼容 API 混部**的 Python asyncio 推理网关（`v0.5.0`），提供两级 Provider/Target 拓扑与三层舱壁隔离、Provider 滑动窗口 RPM 整形、Agent 步数优先级队列、EWMA TTFT 半开熔断、前缀/KV 缓存感知路由，以及开箱即用的 Prometheus + Grafana 观测栈。
 
 ## 解决什么问题
 
-Agent 的多轮请求往往重复携带相同上下文。轮询把同一会话分散到不同推理进程，会减少已有前缀缓存的复用机会；会话亲和则可能把负载集中到某个后端。网关用 `X-Session-ID` 保持会话归属，通过全局和后端并发限制、有界等待队列控制拥塞，并分别记录排队、执行和流式结束原因。
+多轮 Agent 推理存在三类典型痛点：① 轮询打散长 System+Tools 前缀导致重复 Prefill；② 云端聚合 API 的并发/RPM 限流会把 13% 的单请求 429 放大成 50% 的整条 Agent 轨迹失败，而重型生图/OCR 流量又会挤占文本 Agent 配额；③ 慢节点在 `/health` 仍返回 200 时持续拖垮尾延迟。
 
-实现参考 [vLLM Router 的 routing design](https://github.com/vllm-project/production-stack/tree/main/src/vllm_router)。Session affinity、rendezvous hashing、文本前缀哈希和健康过滤都是已有方法，项目贡献是针对本地推理场景的工程实现与故障验证，不包含新路由算法。`Agent-Aware` 在这里指显式会话标识；网关不解析 Agent 工作流或工具调用。
-
-最新的 `prefix_affinity` / `kv_cache_aware` 路由和运行时后端注册说明见[前缀路由](docs/prefix-routing.md)。
+网关通过 `X-Session-ID` 与 `X-Agent-Step` / `X-Agent-Priority` 显式感知会话和轨迹进度，结合三层舱壁准入、60s 滑动窗口 RPM 整形、RPM 溢出跨 Provider 降级与 EWMA 半开熔断来保障整条 Agent 轨迹的 SLO Goodput 与真实账单成本。路由基础设计参考 [vLLM Router](https://github.com/vllm-project/production-stack/tree/main/src/vllm_router)，完整演进蓝图见 [v0.3–v0.5 架构 RFC](docs/rfc-v0.3-architecture.md)，前缀路由细节见[前缀路由](docs/prefix-routing.md)。
 
 ## 架构
 
-![请求、控制与观测路径](docs/assets/architecture-overview.png)
+![请求、控制与观测路径](docs/assets/architecture.svg)
 
-展示图对应的结构保留在可编辑的 [Mermaid 文件](docs/assets/architecture.mmd)和 [SVG 图](docs/assets/architecture.svg)中。[架构说明](docs/architecture.md)列出模块职责、重试边界和资源所有权。
+展示图直接使用仓库内的矢量 [SVG 图](docs/assets/architecture.svg)，对应文本源码保存在 [Mermaid 文件](docs/assets/architecture.mmd)中。[架构说明](docs/architecture.md)列出模块职责、重试边界和资源所有权。
 
-- **路由**：`round_robin`、`session_affinity`、`prefix_affinity`、`kv_cache_aware`。会话亲和使用 `X-Session-ID` 的 SHA-256 rendezvous；前缀策略默认对 prompt 文本分块做 SHA-256 trie，配置 `tokenizer_url` 后改用 llama.cpp `/tokenize` 的 token id；`kv_cache_aware` 只用观测到的 llama.cpp `cache_n` 作为“已验证缓存”证据，不声称知道 KV block 位置。TTL/LRU 限制 trie 状态，避免无限增长。
-- **动态后端**：loopback-only admin API 可在运行时添加/删除/排水（drain）后端，并触发即时健康探测；路由和准入增量更新，前缀 trie 的学习状态不会因增删后端整体清空。
-- **准入**：先选后端，再申请容量；全局和后端并发上限、有界队列、后端内 FIFO；请求体超过上限在准入前返回 413。
-- **生命周期**：固定的请求期限和执行期限；仅连接建立前的失败可以重试，重试会优先选择持有相同前缀的后端；SSE 开始后不切换后端。drain 和进程关闭会等待存量请求完成。
-- **转发与观测**：原生 `/completion`、OpenAI 兼容 `/v1/chat/completions`、`/v1/completions`、`/v1/embeddings` 和 `/v1/models`；JSON 和 SSE；请求 ID 贯穿日志、响应和上游；`/health` 与 Prometheus `/metrics`。
+- **混部拓扑与能力隔离**：分离物理上游 `UpstreamProvider`（共享并发/RPM 配额、Bearer 环境变量鉴权、`active_http` / `passive_only` 健康模式）与逻辑模型 `ModelTarget`（路由/能力强隔离、模型名重写、跨模型降级链），100% 向后兼容旧版 `[[backends]]` 配置。
+- **路由与缓存感知**：支持 `round_robin`、`session_affinity`、`prefix_affinity`、`kv_cache_aware`。前缀策略默认对文本分块做 SHA-256 trie（配置 `tokenizer_url` 后改用 token id），`kv_cache_aware` 同时识别 `llama.cpp timings.cache_n` 与 OpenAI 兼容 `usage.prompt_tokens_details.cached_tokens` 作为已验证缓存证据；非文本/视觉/生图目标自动旁路前缀树。
+- **三层舱壁、RPM 整形与步数优先**：`Global -> Provider -> Target` 单事件循环原子准入 + 60s 滑动窗口 Provider RPM 整形 + 上游 429 / `remaining_requests=0` 冷却反馈 + `X-Agent-Step` 高步数优先队列；当云端预计排队超过 `routing.rpm_overflow_wait_ms` 时自动溢出到同能力未饱和本地目标。
+- **EWMA 熔断与生命周期**：内置 `BackendCircuitTracker`（EWMA TTFT + 半开单探针熔断），固定请求/执行期限，仅连接建立前失败可重试，SSE 发头后永不切换后端；支持 loopback admin API 运行时增删/排水（drain）后端。
+- **转发与观测**：支持 `/completion`、`/v1/chat/completions`、`/v1/completions`、`/v1/embeddings`、`/v1/images/generations` 与 `/v1/models`；`sse.py` 完整捕获 `content`、`reasoning_content`、`reasoning` 与 `tool_calls` 首包 TTFT 及 `usage.cost`；内置 `/health`（含 `active_by_provider` 与 `circuit` 快照）、Prometheus `/metrics` 与 Docker Compose + Grafana 观测栈。
 
-默认只监听 `127.0.0.1`，采用单进程和静态后端。完整边界见[限制](docs/limitations.md)。
+默认单进程部署，完整边界见[限制](docs/limitations.md)。
 
 ## 安装与最简演示
 
@@ -97,7 +95,7 @@ LLAMA_ARG_DEVICE=none LLAMA_ARG_N_GPU_LAYERS=0 \
 uv run --locked pytest -q -m real_backend
 ```
 
-单元测试覆盖路由、配置、准入状态机与 SSE 分帧。HTTP 集成测试启动真实 Uvicorn 和可控假后端，检查增量转发、容量回收和故障交错；真实后端测试用于确认 llama.cpp 协议兼容及会话缓存复用。当前版本的执行记录集中在[发布验证记录](docs/release-verification.md)；可发布测试摘要与 Benchmark 摘要在[evidence](evidence/README.md)，完整 Week 4 原始数据保留在工作区研究目录，不作为当前版本的验收依据。
+单元测试与集成测试（250 项非真机用例，CI 覆盖 Python 3.11/3.12/3.13）覆盖混部拓扑、三层舱壁、RPM 整形、步数优先队列、EWMA 熔断、路由状态机与 SSE 分帧；HTTP 集成测试启动真实 Uvicorn 和可控假后端验证故障交错与资源回收。历史发布验证记录见[发布验证记录](docs/release-verification.md)，`v0.3–v0.4` 真实混部消融实验见[v0.4 消融报告](docs/benchmarks-v0.4.md)。
 
 测试通过只覆盖相应用例。网关任务结束、上游连接关闭和推理引擎内部停止计算是不同层次；当前证据不证明所有内部 KV 或 slot 操作均已取消。
 
@@ -148,7 +146,7 @@ uv run --locked python -m bench.run_bench --repeat 5 \
 
 ## 使用范围与限制
 
-该项目适合作为受信任本机环境中的工程实验和学习展示。它没有 TLS 终止、多租户隔离、完整熔断器或 Kubernetes 服务发现；admin 只有 loopback 限制和可选 bearer token。请求体有上限，但非流式响应仍完整读入内存。会话亲和不等于负载均衡；前缀/token 亲和是本地近似，不感知真实 KV block 位置。单机 0.5B 模型结果不能外推至 GPU 生产服务。
+该项目适合受信任本机或内网单进程环境下的混部实验与 AI Infra 工程展示。它没有 TLS 终止、多租户隔离、Kubernetes 服务发现或多副本分布式状态同步；admin 仅提供 loopback 限制和可选 bearer token。请求体按文本（1 MiB）/ 多模态（10 MiB）分级限流，但非流式响应仍完整读入内存。前缀/token 亲和是网关侧近似，不直接感知推理引擎内部物理 KV block 位置；本机 M4 2B + 云端 20 RPM API 消融结果不能直接外推至大规模 GPU 集群。
 
 部署边界、流式状态码和健康恢复行为见[限制](docs/limitations.md)；指标含义见[指标说明](docs/metrics.md)。[工程讲解提纲](docs/engineering-review.md)可用于准备代码演示。
 

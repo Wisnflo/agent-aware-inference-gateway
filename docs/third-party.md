@@ -4,9 +4,9 @@
 
 ## 设计参考
 
-[vLLM Router](https://github.com/vllm-project/production-stack/blob/main/src/vllm_router/README.md)提供轮询、会话路由与健康发现等设计参考，其所属 [production-stack 采用 Apache-2.0](https://github.com/vllm-project/production-stack/blob/main/LICENSE)。本项目以本地 llama.cpp 为目标，独立组织 Starlette、HTTPX 与 admission controller 的请求生命周期；没有把 production-stack 作为依赖分发。
+[vLLM Router](https://github.com/vllm-project/production-stack/blob/main/src/vllm_router/README.md)提供轮询、会话路由、前缀亲和与健康发现等设计参考，其所属 [production-stack 采用 Apache-2.0](https://github.com/vllm-project/production-stack/blob/main/LICENSE)。本项目面向本地 `llama.cpp`/Ollama 与云端 OpenAI 兼容 API 混部场景，独立组织 Starlette、HTTPX、三层舱壁准入（`AdmissionController`）、Provider RPM 整形与 EWMA 熔断的请求生命周期；没有把 production-stack 作为依赖分发。
 
-Session affinity、rendezvous hashing 与健康过滤均为成熟方法。当前实现不包含 prefix-aware 或 KV-aware routing，不宣称提出新路由算法，也没有与 vLLM Router 做同条件的性能优劣比较。后续若直接引入上游代码，应保留其版权及许可证，并核对对应 NOTICE。
+Session affinity、rendezvous hashing、字符/token 前缀 trie 与健康过滤均为成熟方法。本项目在 `v0.2.0–v0.5.0` 实现了 `prefix_affinity`、`kv_cache_aware`（基于观测到的 `cache_n` / `cached_tokens` 证据）、三层舱壁隔离、Provider RPM 滑动窗口整形与 `X-Agent-Step` 优先级调度，不宣称提出新路由算法，也没有与 vLLM Router 做同条件的性能优劣比较。后续若直接引入上游代码，应保留其版权及许可证，并核对对应 NOTICE。
 
 ## Python 依赖
 
@@ -60,4 +60,4 @@ PY
 
 ## 文档图示
 
-结构图由仓库内 Mermaid 源文件生成；README 展示图以该结构为依据，通过图像生成制作并核对模块关系。Mermaid CLI 是文档生成工具，未加入运行依赖或源码分发。图示仅表达当前代码结构，不包含第三方品牌资产。
+README 展示图直接使用仓库内维护的矢量 SVG（`docs/assets/architecture.svg`），并在 `docs/assets/architecture.mmd` 保留等价 Mermaid 文本定义。图示仅表达当前 `v0.5.0` 代码结构，不包含第三方品牌资产。

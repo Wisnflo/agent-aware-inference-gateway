@@ -6,27 +6,42 @@ config:
   flowchart:
     curve: linear
     padding: 16
-    nodeSpacing: 36
-    rankSpacing: 32
+    nodeSpacing: 32
+    rankSpacing: 36
   themeVariables:
     fontFamily: Arial, sans-serif
-    fontSize: 16px
+    fontSize: 15px
 ---
 flowchart LR
-  client["Client request<br/>X-Session-ID"]
-  response["Client response<br/>JSON or incremental SSE"]
-    router["Router<br/>round robin or affinity"]
-    admission["Admission<br/>caps + bounded FIFO"]
-    proxy["Proxy<br/>HTTPX pools + deadlines"]
-    health["Health<br/>probes + debounce"]
-    observe["Metrics<br/>/health + /metrics"]
-    router --> admission --> proxy
-    health -. healthy set .-> router
-    admission -. capacity .-> observe
-    proxy -. outcomes .-> observe
-  a["llama-server A<br/>same model"]
-  b["llama-server B<br/>same model"]
-  client --> router
-  proxy --> a
-  proxy --> b
-  proxy ==> response
+  client["Agent / OpenAI Client<br/>X-Session-ID, X-Agent-Step<br/>/v1/chat, /v1/images, /completion"]
+
+  subgraph gw["Agent-Aware Inference Gateway (v0.5.0)"]
+    direction TB
+    filter["Capability & Route Filter<br/>logical_model + fallback chains<br/>RPM-saturation overflow"]
+    router["Prefix / KV-Aware Router<br/>SHA-256 or Token Trie<br/>verified cache_n / cached_tokens"]
+    circuit["EWMA TTFT & Circuit Breaker<br/>closed / open / half-open"]
+    admission["3-Level Bulkhead Admission<br/>Global -> Provider -> Target<br/>60s RPM Pacer + Step Priority"]
+    proxy["Async HTTPX Proxy & SSE<br/>deadlines + pre-header retry<br/>reasoning/tool TTFT + usage.cost"]
+    filter --> router --> admission --> proxy
+    circuit -. healthy & non-open .-> filter
+    proxy -. ttft / errors / 429 .-> circuit
+    proxy -. rate-limit feedback .-> admission
+  end
+
+  subgraph upstreams["Hybrid Upstreams"]
+    direction TB
+    local["Local Providers (llama.cpp / Ollama)<br/>active_http health + local KV cache<br/>local-a:fast / local-b:fast"]
+    cloud["Cloud OpenAI-Compat Provider<br/>passive_only + shared 20 RPM/conc<br/>chat / reasoning / ocr / image_gen"]
+  end
+
+  subgraph obs["Observability Stack"]
+    direction TB
+    prom["Prometheus<br/>/metrics + /health"]
+    graf["Grafana Dashboard<br/>TTFT, Cache, Bulkhead, RPM, Cost"]
+    prom --> graf
+  end
+
+  client --> filter
+  proxy --> local
+  proxy --> cloud
+  proxy -. metrics & telemetry .-> prom

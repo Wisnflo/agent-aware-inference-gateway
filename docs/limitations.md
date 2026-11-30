@@ -1,16 +1,16 @@
 # 使用范围与限制
 
-适用范围是受信任的本机实验：一个 Python 网关进程，静态配置的 llama.cpp 后端，以及由使用者控制的请求和模型。默认监听 `127.0.0.1`。开放到不可信网络需要单独设计访问控制和资源保护。
+适用范围是受信任的本机或内网单进程实验/中小规模混部环境：单个 Python 网关进程，支持本地 `llama.cpp`/Ollama 后端与云端 OpenAI 兼容聚合 API 混部，以及由使用者控制的请求和模型。默认监听 `127.0.0.1`（Docker 容器内为 `0.0.0.0`）。开放到不可信公网需要单独设计访问控制与 TLS 终止。
 
 ## 路由与后端
 
-- `prefix_affinity` / `kv_cache_aware` 默认使用字符块 SHA-256 前缀；配置 `tokenizer_url` 后使用 llama.cpp `/tokenize` 的 token id。两者都不是 KV block 查询，token 化也不能证明后端缓存仍然存在。
+- `prefix_affinity` / `kv_cache_aware` 默认使用字符块 SHA-256 前缀；配置 `tokenizer_url` 后使用 `/tokenize` 的 token id。两者都不是 KV block 查询，token 化也不能证明后端缓存仍然存在。
 - 前缀 trie 记录经过本网关的请求；有 TTL 和 LRU 上限，默认 `ttl_seconds=900`、`max_nodes=100000`。其他客户端直接写后端形成的缓存不可见。
-- `kv_cache_aware` 的 `verified` 只来自响应 `timings.cache_n > 0`；一次 `cache_n == 0` 会移除该 prompt 路径的验证标记，不代表后端其他前缀失效。llama.cpp `/slots` 只暴露缓存 token 数，不暴露前缀身份；`/admin/cache` 仅展示这些计数，不参与路由。
-- 没有 prefix-aware 的 LMCache/KV controller、disaggregated prefill/decode 或跨进程缓存索引。
-- 会话亲和可能造成后端负载不均；前缀亲和可能把同一前缀集中到一个后端。恢复后立即 failback，可能再次丢失缓存并形成集中请求。等待队列中的请求不会因健康摘除主动迁移。
+- `kv_cache_aware` 的 `verified` 来自观测到的 `timings.cache_n > 0` 或 OpenAI 兼容 `usage` 显式缓存命中字段（如 `usage.prompt_tokens_details.cached_tokens > 0`）；一次命中为 0 会移除该 prompt 路径的验证标记，不代表后端其他前缀失效。llama.cpp `/slots` 只暴露缓存 token 数，不暴露前缀身份；`/admin/cache` 仅展示这些计数，不参与路由。
+- 没有外部 LMCache/KV controller、disaggregated prefill/decode 或跨进程分布式缓存索引。
+- 会话亲和可能造成后端负载不均；前缀亲和可能把同一前缀集中到一个后端。等待队列中的请求不会因健康摘除主动迁移。
 - 运行时 `/admin/backends` 只有 loopback 限制和可选 bearer token；添加/删除会增量更新 router，保留其余后端的前缀状态。有 active/queued 请求的后端不能直接删除；`/drain` 会等待存量完成，超时后保持 draining。最后一个后端不能删除。drain 不迁移已在队列中的请求，只让它们继续完成。
-- 没有完整熔断器或 Kubernetes 服务发现。后端应使用相同模型与兼容协议。OpenAI 兼容端点是转发接口，不覆盖整个 OpenAI API（已提供 completions、chat completions、embeddings 和 models）；`/v1/embeddings` 是否可用取决于 llama.cpp 的启动参数和版本，网关不会替后端做能力探测。
+- 已内置单进程 EWMA TTFT 与半开熔断器（`BackendCircuitTracker`）及基于 `UpstreamProvider` / `ModelTarget` 的异构模型能力隔离，但没有 Kubernetes 服务发现或多副本分布式状态同步（多副本部署需前置一致性哈希或将 Provider RPM 计数下沉至 Redis）。OpenAI 兼容端点是转发接口，不覆盖全部 OpenAI API（已提供 `/v1/chat/completions`、`/v1/completions`、`/v1/embeddings`、`/v1/images/generations` 和 `/v1/models`）。
 
 ## 取消、期限与资源
 
@@ -34,6 +34,6 @@
 
 ## 性能证据
 
-历史 Week 1–4 数字未按修正后的 SSE 完成条件及显式 CPU 参数重跑，不作为当前版本性能结论。单次演示和真实 E2E 仅说明该配置下的功能行为。
+`v0.3–v0.4` 的混部消融结果见 [v0.4 消融报告](benchmarks-v0.4.md)（MacBook Air M4 24 GB 双 Ollama + 云端 20 RPM API 实测）。更早的 Week 1–4 历史数字未按修正后的 SSE 完成条件重跑，不作为当前版本性能结论。
 
-正式比较应保留硬件、模型、设备日志和所有结果分母。完成请求的 p50/p95 排除了拒绝、超时和失败，不能单独用于声称总体用户体验改善；0.5B CPU 结果不能外推到 GPU 集群或更大模型。
+正式比较应保留硬件、模型与所有结果分母。完成请求的 p50/p95 排除了拒绝、超时和失败，不能单独用于声称总体用户体验改善；本机 M4 2B + 20 RPM 云端 API 结果不能直接外推到大规模 GPU 集群。

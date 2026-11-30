@@ -1,8 +1,9 @@
-"""Local asyncio inference gateway with session/prefix routing and admission.
+"""Agent-aware hybrid inference gateway for local and OpenAI-compatible cloud providers.
 
-Includes request/execution deadlines, bounded admission, safe connection
-retries, health failover, prefix/KV-cache-aware routing, runtime backend
-registration and HTTP/SSE cancellation handling for llama.cpp backends.
+Includes two-tier Provider/Target topology, 3-level bulkhead admission,
+sliding-window Provider RPM pacing with Agent step priority, EWMA TTFT
+half-open circuit breaking, prefix/KV-cache-aware routing, runtime backend
+registration, and HTTP/SSE cancellation handling.
 """
 
-__version__ = "0.2.0"
+__version__ = "0.5.0"
