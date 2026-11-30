@@ -276,3 +276,77 @@ async def test_v1_messages_streaming_passthrough_headers_ttft_and_cache():
     assert metrics.prompt_tokens_fresh.labels("cloud:qwen3.8-chat")._value.get() == 200
     assert metrics.prompt_tokens.labels("cloud:qwen3.8-chat")._value.get() == 2000
     assert metrics.ttft.labels("cloud:qwen3.8-chat")._sum.get() > 0
+
+
+async def test_v1_messages_deduplicates_repeated_sse_usage_chunks():
+    """Upstream proxies may repeat usage on multiple SSE chunks; count once per stream."""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        chunks = [
+            (
+                b"event: message_start\n"
+                b'data: {"type":"message_start","message":{"id":"msg_2","usage":'
+                b'{"input_tokens":500,"cache_read_input_tokens":1500}}}\n\n'
+            ),
+            (
+                b"event: content_block_delta\n"
+                b'data: {"type":"content_block_delta","index":0,'
+                b'"delta":{"type":"text_delta","text":"Hi"},'
+                b'"usage":{"input_tokens":500,"cache_read_input_tokens":1500}}\n\n'
+            ),
+            (
+                b"event: message_delta\n"
+                b'data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},'
+                b'"usage":{"input_tokens":500,"cache_read_input_tokens":1500,"output_tokens":5}}\n\n'
+            ),
+            b'event: message_stop\ndata: {"type":"message_stop"}\n\n',
+        ]
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            stream=_ChunkStream(chunks),
+        )
+
+    cfg = config_from_mapping(
+        {
+            "providers": [
+                {
+                    "id": "cloud-main",
+                    "protocol": "openai_compat",
+                    "url": "http://localhost:19000",
+                    "health_mode": "passive_only",
+                }
+            ],
+            "targets": [
+                {
+                    "id": "cloud:qwen3.8-chat",
+                    "logical_model": "qwen3.8-chat",
+                    "provider_id": "cloud-main",
+                    "upstream_model": "qwen3.8-chat",
+                }
+            ],
+        }
+    )
+    app = create_app(cfg)
+    backend = app.state.pool.get("cloud:qwen3.8-chat")
+    backend.healthy = True
+
+    async with httpx.AsyncClient(
+        base_url="http://localhost:19000",
+        transport=httpx.MockTransport(handler),
+    ) as upstream_client:
+        backend.client = upstream_client
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://gateway",
+        ) as client:
+            resp = await client.post(
+                "/v1/messages",
+                json={"model": "qwen3.8-chat", "stream": True, "messages": [{"role": "user", "content": "hi"}]},
+            )
+            assert resp.status_code == 200
+
+    metrics = app.state.metrics
+    assert metrics.prompt_tokens_cached.labels("cloud:qwen3.8-chat")._value.get() == 1500
+    assert metrics.prompt_tokens_fresh.labels("cloud:qwen3.8-chat")._value.get() == 500
+    assert metrics.prompt_tokens.labels("cloud:qwen3.8-chat")._value.get() == 2000

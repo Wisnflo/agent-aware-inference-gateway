@@ -51,6 +51,7 @@ from .models import (
     ROUTE_ANTHROPIC_MESSAGES,
     ROUTE_CHAT_COMPLETIONS,
     ROUTE_IMAGES_GENERATIONS,
+    UsageObservation,
     extract_usage_observation,
 )
 from .prefix import extract_prompt
@@ -288,6 +289,46 @@ class _StreamState:
     deadline_kind: str = "execution_timeout"
     response_status: int | None = None
     finalized: bool = False
+    merged_usage: UsageObservation | None = None
+    usage_recorded: bool = False
+    prompt: str | None = None
+    prefix_tokens: object = None
+
+
+def _merge_usage(
+    prev: UsageObservation | None, nxt: UsageObservation
+) -> UsageObservation:
+    """Merge repeated/split SSE usage events into one per-stream observation."""
+    if prev is None:
+        return nxt
+    cached = nxt.cached_tokens if nxt.cached_tokens is not None else prev.cached_tokens
+    fresh = (
+        nxt.fresh_prompt_tokens
+        if nxt.fresh_prompt_tokens is not None
+        else prev.fresh_prompt_tokens
+    )
+    prompt = nxt.prompt_tokens if nxt.prompt_tokens is not None else prev.prompt_tokens
+    completion = (
+        nxt.completion_tokens
+        if nxt.completion_tokens is not None
+        else prev.completion_tokens
+    )
+    cost = nxt.cost if nxt.cost is not None else prev.cost
+    mode = (
+        nxt.cache_evidence_mode
+        if nxt.cached_tokens is not None
+        else prev.cache_evidence_mode
+    )
+    source = nxt.source_field if nxt.source_field is not None else prev.source_field
+    return UsageObservation(
+        prompt_tokens=prompt,
+        completion_tokens=completion,
+        cached_tokens=cached,
+        fresh_prompt_tokens=fresh,
+        cost=cost,
+        cache_evidence_mode=mode,
+        source_field=source,
+    )
 
 
 def _exception_is_timeout(exc: BaseException) -> bool:
@@ -1406,6 +1447,8 @@ class Proxy:
         prompt: str | None = None,
         prefix_tokens=None,
     ):
+        state.prompt = prompt
+        state.prefix_tokens = prefix_tokens
         decoder = SSEEventDecoder()
         try:
             async for chunk in upstream.aiter_raw():
@@ -1416,8 +1459,7 @@ class Proxy:
                         backend,
                         started,
                         state.first_content_seen,
-                        prompt,
-                        prefix_tokens,
+                        state,
                     )
                 yield chunk
             for event in decoder.flush():
@@ -1427,8 +1469,7 @@ class Proxy:
                     backend,
                     started,
                     state.first_content_seen,
-                    prompt,
-                    prefix_tokens,
+                    state,
                 )
         except asyncio.CancelledError:
             state.disconnected = True
@@ -1447,6 +1488,12 @@ class Proxy:
         except Exception:
             state.failed = True
             raise
+        finally:
+            if state.merged_usage is not None and not state.usage_recorded:
+                state.usage_recorded = True
+                self._record_usage_observation(
+                    backend, state.merged_usage, state.prompt, state.prefix_tokens
+                )
 
     async def _finalize_stream(
         self,
@@ -1474,6 +1521,11 @@ class Proxy:
             self._release(ticket, route, backend, exit_state)
         finally:
             await self._aclose(upstream)
+        if state.merged_usage is not None and not state.usage_recorded:
+            state.usage_recorded = True
+            self._record_usage_observation(
+                backend, state.merged_usage, state.prompt, state.prefix_tokens
+            )
         if state.events:
             self.metrics.sse_events.labels(backend.id).inc(state.events)
         if state.timed_out:
@@ -1516,8 +1568,7 @@ class Proxy:
         backend: Backend,
         started: float,
         first_content_seen: bool,
-        prompt: str | None = None,
-        prefix_tokens=None,
+        state: _StreamState,
     ) -> bool:
         obj = event.json()
         if obj is None:
@@ -1527,7 +1578,11 @@ class Proxy:
             self.metrics.ttft.labels(backend.id).observe(ttft_s)
             self.circuit.record_ttft(backend.id, ttft_s * 1000.0)
             first_content_seen = True
-        self._observe_timings(backend, obj, prompt, prefix_tokens)
+        obs = extract_usage_observation(
+            obj, cache_evidence_mode=backend.cache_evidence_mode
+        )
+        if obs is not None:
+            state.merged_usage = _merge_usage(state.merged_usage, obs)
         return first_content_seen
 
     def _observe_json_usage(
@@ -1544,20 +1599,19 @@ class Proxy:
             obj = json.loads(raw)
         except (ValueError, RecursionError, UnicodeDecodeError):
             return
-        self._observe_timings(backend, obj, prompt, prefix_tokens)
-
-    def _observe_timings(
-        self,
-        backend: Backend,
-        obj: object,
-        prompt: str | None = None,
-        prefix_tokens=None,
-    ) -> None:
         obs = extract_usage_observation(
             obj, cache_evidence_mode=backend.cache_evidence_mode
         )
-        if obs is None:
-            return
+        if obs is not None:
+            self._record_usage_observation(backend, obs, prompt, prefix_tokens)
+
+    def _record_usage_observation(
+        self,
+        backend: Backend,
+        obs: UsageObservation,
+        prompt: str | None = None,
+        prefix_tokens=None,
+    ) -> None:
         try:
             cached = obs.cached_tokens or 0
             fresh = obs.fresh_prompt_tokens or 0
