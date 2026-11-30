@@ -468,11 +468,23 @@ def extract_prompt(route: str, body: bytes) -> str:
     if route in ("completion", "v1_completions"):
         return _extract_text_or_str_list(data.get("prompt"))
 
-    if route == "chat_completions":
+    if route in ("chat_completions", "anthropic_messages"):
         parts: list[str] = []
         tools = data.get("tools")
         if isinstance(tools, list) and tools:
             parts.append(f"tools: {_canonical_json(tools)}")
+
+        system = data.get("system")
+        if isinstance(system, str) and system:
+            parts.append(f"system: {system}")
+        elif isinstance(system, list):
+            sys_text = " ".join(
+                item.get("text", "")
+                for item in system
+                if isinstance(item, dict) and isinstance(item.get("text"), str)
+            )
+            if sys_text:
+                parts.append(f"system: {sys_text}")
 
         messages = data.get("messages")
         if isinstance(messages, list):
@@ -494,11 +506,32 @@ def extract_prompt(route: str, body: bytes) -> str:
                 if isinstance(content, str):
                     text = content
                 elif isinstance(content, list):
-                    text = " ".join(
-                        item.get("text", "")
-                        for item in content
-                        if isinstance(item, dict) and isinstance(item.get("text"), str)
-                    )
+                    block_parts: list[str] = []
+                    for item in content:
+                        if not isinstance(item, dict):
+                            continue
+                        item_type = item.get("type")
+                        if item_type in ("image", "image_url", "input_image", "document"):
+                            continue
+                        if isinstance(item.get("text"), str) and item["text"]:
+                            block_parts.append(item["text"])
+                        elif item_type == "tool_use":
+                            block_parts.append(
+                                f"tool_use({item.get('name', '')})={_canonical_json(item.get('input', {}))}"
+                            )
+                        elif item_type == "tool_result":
+                            res_content = item.get("content")
+                            if isinstance(res_content, str) and res_content:
+                                block_parts.append(res_content)
+                            elif isinstance(res_content, list):
+                                res_text = " ".join(
+                                    sub.get("text", "")
+                                    for sub in res_content
+                                    if isinstance(sub, dict) and isinstance(sub.get("text"), str)
+                                )
+                                if res_text:
+                                    block_parts.append(res_text)
+                    text = " ".join(block_parts)
                 else:
                     text = ""
 

@@ -133,6 +133,9 @@ def create_app(config: GatewayConfig) -> Starlette:
     async def v1_images_generations(request: Request) -> Response:
         return await proxy.handle(request, route="images_generations")
 
+    async def v1_messages(request: Request) -> Response:
+        return await proxy.handle(request, route="anthropic_messages")
+
     async def v1_models(request: Request) -> Response:
         return await proxy.get_models(request)
 
@@ -454,6 +457,7 @@ def create_app(config: GatewayConfig) -> Starlette:
             Route("/v1/completions", v1_completions, methods=["POST"]),
             Route("/v1/embeddings", v1_embeddings, methods=["POST"]),
             Route("/v1/images/generations", v1_images_generations, methods=["POST"]),
+            Route("/v1/messages", v1_messages, methods=["POST"]),
             Route("/v1/models", v1_models, methods=["GET"]),
             Route("/health", health, methods=["GET"]),
             Route("/metrics", metrics_endpoint, methods=["GET"]),

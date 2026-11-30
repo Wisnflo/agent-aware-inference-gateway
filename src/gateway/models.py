@@ -40,12 +40,14 @@ ROUTE_CHAT_COMPLETIONS = "chat_completions"
 ROUTE_V1_COMPLETIONS = "v1_completions"
 ROUTE_V1_EMBEDDINGS = "v1_embeddings"
 ROUTE_IMAGES_GENERATIONS = "images_generations"
+ROUTE_ANTHROPIC_MESSAGES = "anthropic_messages"
 ALL_ROUTES = (
     ROUTE_COMPLETION,
     ROUTE_CHAT_COMPLETIONS,
     ROUTE_V1_COMPLETIONS,
     ROUTE_V1_EMBEDDINGS,
     ROUTE_IMAGES_GENERATIONS,
+    ROUTE_ANTHROPIC_MESSAGES,
 )
 DEFAULT_TEXT_ROUTES = frozenset(
     {
@@ -53,6 +55,7 @@ DEFAULT_TEXT_ROUTES = frozenset(
         ROUTE_CHAT_COMPLETIONS,
         ROUTE_V1_COMPLETIONS,
         ROUTE_V1_EMBEDDINGS,
+        ROUTE_ANTHROPIC_MESSAGES,
     }
 )
 DEFAULT_OPENAI_TEXT_ROUTES = frozenset(
@@ -60,6 +63,7 @@ DEFAULT_OPENAI_TEXT_ROUTES = frozenset(
         ROUTE_CHAT_COMPLETIONS,
         ROUTE_V1_COMPLETIONS,
         ROUTE_V1_EMBEDDINGS,
+        ROUTE_ANTHROPIC_MESSAGES,
     }
 )
 
@@ -154,6 +158,7 @@ class UpstreamProviderConfig:
             ROUTE_V1_COMPLETIONS: "/v1/completions",
             ROUTE_V1_EMBEDDINGS: "/v1/embeddings",
             ROUTE_IMAGES_GENERATIONS: "/v1/images/generations",
+            ROUTE_ANTHROPIC_MESSAGES: "/v1/messages",
         }[route]
         if self.base_url.endswith("/v1") and raw_path.startswith("/v1/"):
             raw_path = raw_path[3:]
@@ -325,11 +330,23 @@ def extract_usage_observation(
 
     usage = payload.get("usage")
     if not isinstance(usage, dict):
+        # Anthropic SSE ``message_start`` embeds usage inside ``message.usage``.
+        msg = payload.get("message")
+        if isinstance(msg, dict) and isinstance(msg.get("usage"), dict):
+            usage = msg["usage"]
+    if not isinstance(usage, dict):
         return None
 
-    prompt_tokens = _as_non_neg_int(usage.get("prompt_tokens"))
-    if prompt_tokens is None:
-        prompt_tokens = _as_non_neg_int(usage.get("input_tokens"))
+    raw_prompt = _as_non_neg_int(usage.get("prompt_tokens"))
+    raw_input = _as_non_neg_int(usage.get("input_tokens"))
+    cache_creation = _as_non_neg_int(usage.get("cache_creation_input_tokens"))
+    anthropic_cache_read = _as_non_neg_int(usage.get("cache_read_input_tokens"))
+    is_anthropic_usage = raw_prompt is None and (
+        raw_input is not None
+        or anthropic_cache_read is not None
+        or cache_creation is not None
+    )
+    prompt_tokens = raw_prompt if raw_prompt is not None else raw_input
     completion_tokens = _as_non_neg_int(usage.get("completion_tokens"))
     if completion_tokens is None:
         completion_tokens = _as_non_neg_int(usage.get("output_tokens"))
@@ -349,22 +366,29 @@ def extract_usage_observation(
             if val is not None:
                 cached_tokens = val
                 source_field = "usage.prompt_cache_hit_tokens"
-        if cached_tokens is None:
-            val = _as_non_neg_int(usage.get("cache_read_input_tokens"))
-            if val is not None:
-                cached_tokens = val
-                source_field = "usage.cache_read_input_tokens"
+        if cached_tokens is None and anthropic_cache_read is not None:
+            cached_tokens = anthropic_cache_read
+            source_field = "usage.cache_read_input_tokens"
 
     if (
         prompt_tokens is None
         and completion_tokens is None
         and cached_tokens is None
+        and cache_creation is None
         and cost is None
     ):
         return None
 
     fresh_prompt: int | None = None
-    if prompt_tokens is not None and cached_tokens is not None:
+    if is_anthropic_usage:
+        # Anthropic reports uncached input_tokens separately from cache_read
+        # and cache_creation tokens; combine them for accurate total prompt.
+        uncached = (raw_input or 0) + (cache_creation or 0)
+        read_cached = cached_tokens or 0
+        if raw_input is not None or cache_creation is not None or cached_tokens is not None:
+            fresh_prompt = uncached
+            prompt_tokens = uncached + read_cached
+    elif prompt_tokens is not None and cached_tokens is not None:
         fresh_prompt = max(0, prompt_tokens - cached_tokens)
     elif prompt_tokens is not None:
         fresh_prompt = prompt_tokens

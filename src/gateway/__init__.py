@@ -6,4 +6,4 @@ half-open circuit breaking, prefix/KV-cache-aware routing, runtime backend
 registration, and HTTP/SSE cancellation handling.
 """
 
-__version__ = "0.5.0"
+__version__ = "0.6.0"

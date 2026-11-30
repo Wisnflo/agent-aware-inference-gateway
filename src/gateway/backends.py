@@ -31,6 +31,7 @@ from .models import (
     HEALTH_MODE_ACTIVE,
     HEALTH_MODE_PASSIVE,
     PROTOCOL_LLAMA_CPP,
+    ROUTE_ANTHROPIC_MESSAGES,
     ROUTE_CHAT_COMPLETIONS,
     ROUTE_COMPLETION,
     ROUTE_IMAGES_GENERATIONS,
@@ -104,6 +105,7 @@ class Backend:
             ROUTE_V1_COMPLETIONS: "/v1/completions",
             ROUTE_V1_EMBEDDINGS: "/v1/embeddings",
             ROUTE_IMAGES_GENERATIONS: "/v1/images/generations",
+            ROUTE_ANTHROPIC_MESSAGES: "/v1/messages",
         }[route]
         if self.base_url.endswith("/v1") and raw_path.startswith("/v1/"):
             raw_path = raw_path[3:]

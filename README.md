@@ -18,7 +18,7 @@
 - **路由与缓存感知**：支持 `round_robin`、`session_affinity`、`prefix_affinity`、`kv_cache_aware`。前缀策略默认对文本分块做 SHA-256 trie（配置 `tokenizer_url` 后改用 token id），`kv_cache_aware` 同时识别 `llama.cpp timings.cache_n` 与 OpenAI 兼容 `usage.prompt_tokens_details.cached_tokens` 作为已验证缓存证据；非文本/视觉/生图目标自动旁路前缀树。
 - **三层舱壁、RPM 整形与步数优先**：`Global -> Provider -> Target` 单事件循环原子准入 + 60s 滑动窗口 Provider RPM 整形 + 上游 429 / `remaining_requests=0` 冷却反馈 + `X-Agent-Step` 高步数优先队列；当云端预计排队超过 `routing.rpm_overflow_wait_ms` 时自动溢出到同能力未饱和本地目标。
 - **EWMA 熔断与生命周期**：内置 `BackendCircuitTracker`（EWMA TTFT + 半开单探针熔断），固定请求/执行期限，仅连接建立前失败可重试，SSE 发头后永不切换后端；支持 loopback admin API 运行时增删/排水（drain）后端。
-- **转发与观测**：支持 `/completion`、`/v1/chat/completions`、`/v1/completions`、`/v1/embeddings`、`/v1/images/generations` 与 `/v1/models`；`sse.py` 完整捕获 `content`、`reasoning_content`、`reasoning` 与 `tool_calls` 首包 TTFT 及 `usage.cost`；内置 `/health`（含 `active_by_provider` 与 `circuit` 快照）、Prometheus `/metrics` 与 Docker Compose + Grafana 观测栈。
+- **转发与观测**：支持 `/completion`、OpenAI 兼容 `/v1/chat/completions`、`/v1/completions`、`/v1/embeddings`、`/v1/images/generations`、`/v1/models` 以及原生 **Anthropic `/v1/messages`**（可直接通过 CC Switch 接管日常 Claude Code，见 [Claude Code 接入指南](docs/claude-code-ccswitch.md)）；`sse.py` 完整捕获 `content`、`reasoning_content`、`reasoning`、`tool_calls` 与 Anthropic `thinking_delta`/`text_delta`/`tool_use` 首包 TTFT，以及 `usage.cost` 与 `cache_read_input_tokens`；内置 `/health`（含 `active_by_provider` 与 `circuit` 快照）、Prometheus `/metrics` 与 Docker Compose + Grafana 观测栈。
 
 默认单进程部署，完整边界见[限制](docs/limitations.md)。
 

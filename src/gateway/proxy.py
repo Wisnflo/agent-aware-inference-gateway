@@ -48,6 +48,7 @@ from .config import GatewayConfig
 from .metrics import Metrics
 from .middleware import REQUEST_ID_HEADER
 from .models import (
+    ROUTE_ANTHROPIC_MESSAGES,
     ROUTE_CHAT_COMPLETIONS,
     ROUTE_IMAGES_GENERATIONS,
     extract_usage_observation,
@@ -122,10 +123,11 @@ class _ParsedBodyMeta:
     has_vision: bool = False
     required_capabilities: frozenset[str] = frozenset({"text"})
     prompt_text: str = ""
+    message_count: int = 0
 
 
 def _inspect_body(route: str, body: bytes) -> _ParsedBodyMeta:
-    """Extract model, stream flag, multimodal capabilities, and safe text prompt."""
+    """Extract model, stream flag, multimodal capabilities, turn depth, and safe text prompt."""
     if route == ROUTE_IMAGES_GENERATIONS:
         model = None
         if body:
@@ -141,11 +143,13 @@ def _inspect_body(route: str, body: bytes) -> _ParsedBodyMeta:
             has_vision=False,
             required_capabilities=frozenset({"image_generation"}),
             prompt_text="",
+            message_count=0,
         )
 
     model = None
     stream = False
     has_vision = False
+    message_count = 0
     if body:
         try:
             data = json.loads(body)
@@ -158,6 +162,7 @@ def _inspect_body(route: str, body: bytes) -> _ParsedBodyMeta:
             stream = bool(data.get("stream") is True)
             messages = data.get("messages")
             if isinstance(messages, list):
+                message_count = len(messages)
                 for msg in messages:
                     if not isinstance(msg, dict):
                         continue
@@ -167,7 +172,10 @@ def _inspect_body(route: str, body: bytes) -> _ParsedBodyMeta:
                             if not isinstance(item, dict):
                                 continue
                             item_type = item.get("type")
-                            if item_type in ("image_url", "input_image") or "image_url" in item:
+                            if (
+                                item_type in ("image_url", "input_image", "image")
+                                or "image_url" in item
+                            ):
                                 has_vision = True
                                 break
                     if has_vision:
@@ -181,6 +189,7 @@ def _inspect_body(route: str, body: bytes) -> _ParsedBodyMeta:
         has_vision=has_vision,
         required_capabilities=required_caps,
         prompt_text=prompt_text,
+        message_count=message_count,
     )
 
 
@@ -220,8 +229,13 @@ def _prepare_upstream_body(
     return json.dumps(data, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
 
 
-def _extract_priority(request: Request) -> int:
-    """Resolve scheduling priority from X-Agent-Priority or X-Agent-Step."""
+def _extract_priority(
+    request: Request,
+    *,
+    message_count: int = 0,
+    infer_from_messages: bool = False,
+) -> int:
+    """Resolve scheduling priority from explicit Agent headers or implicit turn depth."""
     raw_prio = request.headers.get("x-agent-priority")
     if raw_prio is not None:
         try:
@@ -234,6 +248,10 @@ def _extract_priority(request: Request) -> int:
             return max(0, int(raw_step))
         except ValueError:
             pass
+    if infer_from_messages and message_count >= 4:
+        # Zero-invasion Agent progress inference for clients like Claude Code
+        # that do not send custom X-Agent-Step headers.
+        return min(32, message_count // 2)
     return 0
 
 
@@ -434,6 +452,7 @@ class Proxy:
         if self.config.hybrid_topology and route in (
             ROUTE_CHAT_COMPLETIONS,
             ROUTE_IMAGES_GENERATIONS,
+            ROUTE_ANTHROPIC_MESSAGES,
         ):
             return self.config.max_multimodal_body_bytes
         return self.config.max_request_body_bytes
@@ -485,7 +504,7 @@ class Proxy:
 
         meta = _inspect_body(route, body)
         if (
-            route != ROUTE_IMAGES_GENERATIONS
+            route not in (ROUTE_IMAGES_GENERATIONS, ROUTE_ANTHROPIC_MESSAGES)
             and not meta.has_vision
             and len(body) > self.config.max_request_body_bytes
         ):
@@ -609,7 +628,11 @@ class Proxy:
             session_fingerprint(session_id),
         )
 
-        priority = _extract_priority(request)
+        priority = _extract_priority(
+            request,
+            message_count=meta.message_count,
+            infer_from_messages=self.config.hybrid_topology,
+        )
         try:
             if priority:
                 ticket = await self._acquire(
@@ -1611,7 +1634,7 @@ class Proxy:
             lowered = key.lower()
             if lowered in HOP_BY_HOP or lowered in INTERNAL_HEADERS:
                 continue
-            if strip_auth and lowered == "authorization":
+            if strip_auth and lowered in ("authorization", "x-api-key"):
                 continue
             headers[key] = value
         # Keep SSE bytes opaque: no compression and no automatic decoding.
@@ -1633,6 +1656,7 @@ class Proxy:
             "v1_completions": "/v1/completions",
             "v1_embeddings": "/v1/embeddings",
             "images_generations": "/v1/images/generations",
+            "anthropic_messages": "/v1/messages",
         }[route]
         if query:
             path = f"{path}?{query}"

@@ -1,6 +1,6 @@
 [project]
 name = "agent-gateway"
-version = "0.5.0"
+version = "0.6.0"
 description = "Agent-aware hybrid inference gateway for local llama.cpp/Ollama and OpenAI-compatible cloud providers"
 readme = "README.md"
 requires-python = ">=3.11"

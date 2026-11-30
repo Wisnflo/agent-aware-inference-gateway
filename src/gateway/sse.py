@@ -115,17 +115,31 @@ def _parse_event(raw: bytes) -> SSEEvent | None:
 
 
 def first_content(obj: object) -> str | None:
-    """Return generated text or first-token signal from llama.cpp/OpenAI SSE.
+    """Return generated text or first-token signal from llama.cpp/OpenAI/Anthropic SSE.
 
     Reasoning models emit ``delta.reasoning_content`` (or ``delta.reasoning``)
-    before ``delta.content``, and Agent tool-calling turns may emit only
-    ``delta.tool_calls``.  Recognizing all three prevents TTFT undercounting.
+    before ``delta.content``, Agent tool-calling turns may emit only
+    ``delta.tool_calls``, and Anthropic Messages SSE emits
+    ``content_block_delta`` (``text_delta``, ``thinking_delta``,
+    ``input_json_delta``) or ``content_block_start`` (``tool_use``).
     """
     if not isinstance(obj, dict):
         return None
     content = obj.get("content")
     if isinstance(content, str) and content:
         return content
+    event_type = obj.get("type")
+    if event_type == "content_block_delta":
+        delta = obj.get("delta")
+        if isinstance(delta, dict):
+            for key in ("text", "thinking", "partial_json"):
+                text = delta.get(key)
+                if isinstance(text, str) and text:
+                    return text
+    elif event_type == "content_block_start":
+        block = obj.get("content_block")
+        if isinstance(block, dict) and block.get("type") == "tool_use":
+            return "<tool_call>"
     choices = obj.get("choices")
     if isinstance(choices, list) and choices:
         choice = choices[0]
