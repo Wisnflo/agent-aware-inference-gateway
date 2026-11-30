@@ -60,4 +60,4 @@ PY
 
 ## 文档图示
 
-README 展示图直接使用仓库内维护的矢量 SVG（`docs/assets/architecture.svg`），并在 `docs/assets/architecture.mmd` 保留等价 Mermaid 文本定义。图示仅表达当前 `v0.5.0` 代码结构，不包含第三方品牌资产。
+结构图定义保留在 `docs/assets/architecture.mmd` 与 `docs/assets/architecture.svg`；README 展示图（`docs/assets/architecture-overview.png`）以该结构为依据制作并核对模块关系。图示仅表达当前 `v0.5.0` 代码结构，不包含第三方品牌资产。

@@ -10,9 +10,9 @@
 
 ## 架构
 
-![请求、控制与观测路径](docs/assets/architecture.svg)
+![请求、控制与观测路径](docs/assets/architecture-overview.png)
 
-展示图直接使用仓库内的矢量 [SVG 图](docs/assets/architecture.svg)，对应文本源码保存在 [Mermaid 文件](docs/assets/architecture.mmd)中。[架构说明](docs/architecture.md)列出模块职责、重试边界和资源所有权。
+展示图对应的结构保留在可编辑的 [Mermaid 文件](docs/assets/architecture.mmd)和 [SVG 图](docs/assets/architecture.svg)中。[架构说明](docs/architecture.md)列出模块职责、重试边界和资源所有权。
 
 - **混部拓扑与能力隔离**：分离物理上游 `UpstreamProvider`（共享并发/RPM 配额、Bearer 环境变量鉴权、`active_http` / `passive_only` 健康模式）与逻辑模型 `ModelTarget`（路由/能力强隔离、模型名重写、跨模型降级链），100% 向后兼容旧版 `[[backends]]` 配置。
 - **路由与缓存感知**：支持 `round_robin`、`session_affinity`、`prefix_affinity`、`kv_cache_aware`。前缀策略默认对文本分块做 SHA-256 trie（配置 `tokenizer_url` 后改用 token id），`kv_cache_aware` 同时识别 `llama.cpp timings.cache_n` 与 OpenAI 兼容 `usage.prompt_tokens_details.cached_tokens` 作为已验证缓存证据；非文本/视觉/生图目标自动旁路前缀树。
